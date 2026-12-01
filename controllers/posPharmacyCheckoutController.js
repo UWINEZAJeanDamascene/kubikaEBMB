@@ -238,10 +238,12 @@ exports.listBatches = async (req, res, next) => {
       warehouse: warehouseId,
       qtyOnHand: { $gt: 0 },
       isQuarantined: { $ne: true },
-      recallStatus: 'active',
       expiryDate: { $ne: null },
     }).sort({ expiryDate: 1, createdAt: 1 });
     const data = batches
+      .filter((batch) => String(batch.recallStatus || 'active').trim().toLowerCase() === 'active'
+        && Math.max(0, Number(batch.qtyOnHand || 0) - Number(batch.reservedQuantity || 0)) > 0
+        && batchStatus({ expiryDate: batch.expiryDate }) === 'saleable')
       .map((batch) => {
         const availableQuantity = Math.max(
           0,
@@ -254,9 +256,7 @@ exports.listBatches = async (req, res, next) => {
           pharmacyPriceCeiling: batch.pharmacyPriceCeiling == null ? null : Number(batch.pharmacyPriceCeiling),
           availableQuantity,
         };
-      })
-      .filter((batch) => batch.availableQuantity > 0
-        && batchStatus({ expiryDate: batch.expiryDate }) === 'saleable');
+      });
     return res.json({ success: true, data });
   } catch (error) {
     return next(error);

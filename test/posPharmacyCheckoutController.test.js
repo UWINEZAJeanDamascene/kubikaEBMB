@@ -199,6 +199,8 @@ describe('Pharmacy checkout lookup endpoints', () => {
         { _id: 'batch-1', batchNo: 'LOT-A', qtyOnHand: 8, reservedQuantity: 2, expiryDate: new Date(Date.now() + 86_400_000) },
         { _id: 'batch-2', batchNo: 'LOT-B', qtyOnHand: 1, reservedQuantity: 1, expiryDate: null },
         { _id: 'batch-3', batchNo: 'LOT-C', qtyOnHand: 4, reservedQuantity: 0, expiryDate: new Date(Date.now() - 86_400_000) },
+        { _id: 'batch-4', batchNo: 'LOT-D', qtyOnHand: 3, reservedQuantity: 0, recallStatus: 'ACTIVE', expiryDate: new Date(Date.now() + 2 * 86_400_000) },
+        { _id: 'batch-5', batchNo: 'LOT-E', qtyOnHand: 3, reservedQuantity: 0, recallStatus: 'recalled', expiryDate: new Date(Date.now() + 3 * 86_400_000) },
       ]),
     });
     const res = response();
@@ -214,8 +216,10 @@ describe('Pharmacy checkout lookup endpoints', () => {
       product: '507f1f77bcf86cd799439011',
       warehouse: '507f1f77bcf86cd799439012',
     }));
+    expect(StockBatch.find.mock.calls[0][0].recallStatus).toBeUndefined();
     expect(res.body.data).toEqual([
       expect.objectContaining({ id: 'batch-1', batchNo: 'LOT-A', availableQuantity: 6 }),
+      expect.objectContaining({ id: 'batch-4', batchNo: 'LOT-D', availableQuantity: 3 }),
     ]);
   });
 });

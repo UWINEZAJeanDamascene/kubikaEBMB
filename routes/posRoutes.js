@@ -113,6 +113,9 @@ const requirePharmacyRegister = requirePosSystemTillType('pharmacy');
 const requireProductionRestaurantRegister = requirePosTrainingModeDisabled();
 const canManagePosRegisters = requirePermissionOrRoles('pos.admin', 'registers', ['admin', 'manager', 'store_manager']);
 const canReadRestaurantReports = requirePosPermissions({ resource: 'pos.report', action: 'x' });
+const canReadPharmacyReports = requirePermissionOrRoles('pos.report', 'x', [
+  'admin', 'manager', 'sales', 'cashier', 'supervisor', 'store_manager', 'owner', 'accountant', 'viewer',
+]);
 const posPrintAgentRoutes = require('./posPrintAgentRoutes');
 
 router.use('/print-agent', posPrintAgentRoutes);
@@ -121,6 +124,7 @@ router.use('/payment-settings', posPaymentSettingsRoutes);
 const canManagePosSettings = requirePermissionOrRoles('pos.admin', 'settings', ['admin', 'manager', 'store_manager', 'owner']);
 router.get('/admin/pharmacy-settings', protect, requireCompanyHeader, canManagePosSettings, posPharmacyController.getSettings);
 router.put('/admin/pharmacy-settings', protect, requireCompanyHeader, canManagePosSettings, idem(posPharmacyController.updateSettings));
+router.get('/admin/pharmacy/reports', protect, requireCompanyHeader, canReadPharmacyReports, posPharmacyController.getAdminReports);
 router.get('/admin/pharmacy-settings/branches', protect, requireCompanyHeader, canManagePosSettings, posPharmacyController.getBranchProfiles);
 router.put('/admin/pharmacy-settings/branches/:branchId', protect, requireCompanyHeader, canManagePosSettings, idem(posPharmacyController.updateBranchProfile));
 router.get('/admin/pharmacy/cold-chain/units', protect, requireCompanyHeader, canManagePosSettings, posPharmacyColdChainController.listUnits);

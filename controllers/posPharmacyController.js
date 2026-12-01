@@ -616,6 +616,41 @@ exports.getReports = async (req, res, next) => {
   }
 };
 
+// Back-office users with POS report access can view Pharmacy aggregates without
+// opening a cashier session. This route deliberately omits register and branch
+// scope; the company header remains tenant-validated by requireCompanyHeader.
+exports.getAdminReports = async (req, res, next) => {
+  try {
+    const companyId = companyIdFor(req);
+    if (!companyId) {
+      return res.status(400).json({
+        success: false,
+        code: 'COMPANY_REQUIRED',
+        message: 'A company is required to generate Pharmacy reports.',
+      });
+    }
+    const range = normalizeReportRange(req.query?.from, req.query?.to);
+    const report = await getPharmacyReport(companyId, range, prisma);
+    const format = String(req.query?.format || '').toLowerCase();
+    if (format) {
+      const { buffer, contentType, extension } = await exportPharmacyReport(report, format);
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="pharmacy-operations-${report.period.from}-to-${report.period.to}.${extension}"`);
+      return res.send(buffer);
+    }
+    return res.json({ success: true, data: { report, latestDailySnapshot: null } });
+  } catch (error) {
+    if (error?.status) {
+      return res.status(error.status).json({
+        success: false,
+        code: error.code || 'PHARMACY_REPORT_REQUEST_INVALID',
+        message: error.message,
+      });
+    }
+    return next(error);
+  }
+};
+
 exports.getControlledLedger = async (req, res, next) => {
   try {
     const context = req.posAuthContext;
