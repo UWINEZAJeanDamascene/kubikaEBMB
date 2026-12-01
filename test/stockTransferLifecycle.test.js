@@ -59,6 +59,34 @@ describe('stock transfer receipt validation', () => {
     }])).toThrow(/match the dispatched batches/);
   });
 
+  test('requires Pharmacy transfer batches to carry the same valid expiry date end to end', () => {
+    const expiryDate = '2099-10-31T00:00:00.000Z';
+    const line = {
+      _id: 'pharmacy-line',
+      qty: 2,
+      trackBatch: true,
+      requireBatchExpiry: true,
+      inventoryIdentity: {
+        batches: [{ batchNumber: 'MED-1', lotNumber: 'LOT-1', quantity: 2, expiryDate }],
+      },
+    };
+    const receipt = (batch) => ({
+      lineId: 'pharmacy-line',
+      qtyReceived: 2,
+      batches: [batch],
+    });
+
+    expect(buildReceiptPlan([line], [receipt({
+      batchNumber: 'MED-1', lotNumber: 'LOT-1', quantity: 2, expiryDate,
+    })])[0].batches[0].expiryDate).toBe(expiryDate);
+    expect(() => buildReceiptPlan([line], [receipt({
+      batchNumber: 'MED-1', lotNumber: 'LOT-1', quantity: 2,
+    })])).toThrow(/valid, unexpired expiry date/);
+    expect(() => buildReceiptPlan([line], [receipt({
+      batchNumber: 'MED-1', lotNumber: 'LOT-1', quantity: 2, expiryDate: '2099-11-01T00:00:00.000Z',
+    })])).toThrow(/match the dispatched stock/);
+  });
+
   test('rejects negative, non-numeric and identity-mismatched receipts', () => {
     const line = { _id: 'line-1', qty: 2 };
     expect(() => buildReceiptPlan([line], [{ lineId: 'line-1', qtyReceived: -1 }])).toThrow(/non-negative/);

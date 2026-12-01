@@ -28,6 +28,15 @@ jest.mock('../services/posVoucherService', () => ({ releaseInvoiceReservations: 
 jest.mock('../services/posRestaurantBillingSettingsService', () => ({
   getSettings: jest.fn(),
   effectiveRate: jest.fn(),
+  isFiscalGateOpen: jest.fn().mockResolvedValue(false),
+  assertFiscalTreatmentApproved: jest.fn((settings, fiscalGateOpen = false) => {
+    if (!fiscalGateOpen && (settings?.tipsEnabled === true || settings?.serviceChargeMode !== 'off')) {
+      throw Object.assign(new Error('Fiscal treatment is unapproved.'), {
+        code: 'RESTAURANT_FISCAL_TREATMENT_UNAPPROVED',
+        statusCode: 409,
+      });
+    }
+  }),
 }));
 
 const { dbClient, prisma } = require('../lib/prisma');
@@ -343,6 +352,22 @@ describe('Restaurant bill service', () => {
     expect(paymentsController.completeSale).not.toHaveBeenCalled();
   });
 
+  test('blocks settlement of an existing bill that already contains a service charge', async () => {
+    billRow = { ...billRow, serviceChargeAmount: '10', serviceChargeTaxAmount: '0' };
+    billRows = [billRow];
+
+    await expect(billService.settleBill(COMPANY_ID, BILL_ID, makeRequest({
+      payments: [{ method: 'CASH', amount: 128 }],
+    }))).rejects.toMatchObject({
+      code: 'RESTAURANT_FISCAL_TREATMENT_UNAPPROVED',
+      statusCode: 409,
+    });
+
+    expect(database.invoice.findFirst).not.toHaveBeenCalled();
+    expect(paymentsController.recordCashPayment).not.toHaveBeenCalled();
+    expect(paymentsController.completeSale).not.toHaveBeenCalled();
+  });
+
   test('records a partial payment and leaves the remaining balance open', async () => {
     const result = await billService.settleBill(COMPANY_ID, BILL_ID, makeRequest({
       payments: [{ method: 'CASH', amount: 50 }],
@@ -634,6 +659,107 @@ describe('Restaurant bill service', () => {
     });
   });
 
+  test('issues one bill check per assigned seat and validates the seat-split claim', async () => {
+    const itemOneId = '2'.repeat(24);
+    const itemTwoId = '3'.repeat(24);
+    const productId = '4'.repeat(24);
+    billRows = [];
+    orderService.claimBill.mockResolvedValue({
+      id: ORDER_ID,
+      version: 3,
+      guestCount: 2,
+      items: [
+        { id: itemOneId, status: 'sent', seatNumber: 1, productId, name: 'Tea', quantity: 1, unitPrice: 100, taxRate: 18, taxCode: 'B', modifiers: [] },
+        { id: itemTwoId, status: 'sent', seatNumber: 2, productId, name: 'Coffee', quantity: 1, unitPrice: 100, taxRate: 18, taxCode: 'B', modifiers: [] },
+      ],
+    });
+    let createdCount = 0;
+    paymentsController.createPendingSale.mockImplementation(async (req, res) => {
+      createdCount += 1;
+      const id = `${createdCount === 1 ? '8' : '9'}`.repeat(24);
+      const lines = req.body.items.map((line, index) => ({
+        lineOrder: index,
+        productId: line.productId,
+        qty: line.quantity,
+        unitPrice: line.unitPrice,
+        taxCode: line.taxCode,
+        taxRate: line.taxRate,
+        description: line.description,
+        lineSubtotal: 100,
+        discountPct: 0,
+        lineTax: 18,
+        lineTotal: 118,
+        serviceChargeExempt: req.posRestaurantCheckout.lines[index].serviceChargeExempt === true,
+      }));
+      invoices.push({
+        ...invoice,
+        id,
+        status: 'PENDING_PAYMENT',
+        subtotal: 100,
+        taxAmount: 18,
+        totalAmount: 118,
+        referenceNo: `INV-SEAT-${createdCount}`,
+        lines,
+        posCheckoutPayload: { restaurantCheckoutSnapshot: req.posRestaurantCheckout },
+      });
+      res.json({ success: true, data: { id } });
+    });
+
+    const result = await billService.issueBill(COMPANY_ID, ORDER_ID, makeRequest({ splitType: 'seat' }));
+
+    expect(orderService.claimBill).toHaveBeenCalledWith(
+      COMPANY_ID,
+      ORDER_ID,
+      expect.objectContaining({ registerId: REGISTER_ID }),
+      `restaurant-bill-issued-${ORDER_ID}`,
+      { splitBySeat: true, maxSeatCount: 20 },
+    );
+    expect(result.splitType).toBe('seat');
+    expect(result.checks).toHaveLength(2);
+    expect(result.checks.map((check) => check.guestNumber)).toEqual([1, 2]);
+    expect(new Set(result.checks.map((check) => check.invoiceId)).size).toBe(2);
+    expect(paymentsController.createPendingSale).toHaveBeenCalledTimes(2);
+    expect(paymentsController.createPendingSale.mock.calls.map(([req]) => req.posRestaurantCheckout.lines[0].itemId))
+      .toEqual([itemOneId, itemTwoId]);
+  });
+
+  test('blocks bill issuance when legacy settings enable an unapproved service charge', async () => {
+    billRows = [];
+    billingSettingsService.getSettings.mockResolvedValue({
+      tipsEnabled: false,
+      serviceChargeMode: 'income',
+      registers: [],
+      taxClasses: [],
+    });
+
+    await expect(billService.issueBill(COMPANY_ID, ORDER_ID, makeRequest({ splitType: 'single' })))
+      .rejects.toMatchObject({ code: 'RESTAURANT_FISCAL_TREATMENT_UNAPPROVED' });
+
+    expect(orderService.claimBill).not.toHaveBeenCalled();
+    expect(paymentsController.createPendingSale).not.toHaveBeenCalled();
+  });
+
+  test('does not block a regular bill because only the legacy tip setting is enabled', async () => {
+    billRows = [];
+    billingSettingsService.getSettings.mockResolvedValue({
+      tipsEnabled: true,
+      serviceChargeMode: 'off',
+      registers: [],
+      taxClasses: [],
+    });
+    orderService.claimBill.mockRejectedValueOnce(Object.assign(new Error('Reached order claim.'), {
+      code: 'TEST_ORDER_CLAIM_REACHED',
+    }));
+
+    await expect(billService.issueBill(COMPANY_ID, ORDER_ID, makeRequest({ splitType: 'single' })))
+      .rejects.toMatchObject({ code: 'TEST_ORDER_CLAIM_REACHED' });
+
+    expect(billingSettingsService.assertFiscalTreatmentApproved).toHaveBeenCalledWith({
+      tipsEnabled: false,
+      serviceChargeMode: 'off',
+    }, undefined);
+  });
+
   test('includes a saved promotion in the Restaurant checkout snapshot', async () => {
     const itemId = '2'.repeat(24);
     const productId = '4'.repeat(24);
@@ -673,7 +799,7 @@ describe('Restaurant bill service', () => {
     });
   });
 
-  test('calculates one whole-check service charge and allocates it across item-split checks', async () => {
+  test('calculates an approved whole-check service charge across item-split checks', async () => {
     const itemOneId = '2'.repeat(24);
     const itemTwoId = '3'.repeat(24);
     const productId = '4'.repeat(24);
@@ -697,6 +823,7 @@ describe('Restaurant bill service', () => {
       registers: [{ registerId: REGISTER_ID, ready: true }],
       taxClasses: [{ id: taxClassId, code: 'A', ratePct: 0 }],
     });
+    billingSettingsService.assertFiscalTreatmentApproved.mockImplementationOnce(() => undefined);
     let createdCount = 0;
     paymentsController.createPendingSale.mockImplementation(async (req, res) => {
       createdCount += 1;
@@ -745,7 +872,7 @@ describe('Restaurant bill service', () => {
       .every((entry) => entry.lines.filter((line) => line.isServiceLine).length === 1)).toBe(true);
   });
 
-  test('requires a manager reason and audits a service-charge rate override', async () => {
+  test('requires a manager reason and audits an approved service-charge rate override', async () => {
     const itemId = '2'.repeat(24);
     const productId = '4'.repeat(24);
     const taxClassId = '5'.repeat(24);
@@ -767,6 +894,7 @@ describe('Restaurant bill service', () => {
       registers: [{ registerId: REGISTER_ID, ready: true }],
       taxClasses: [{ id: taxClassId, code: 'A', ratePct: 0 }],
     });
+    billingSettingsService.assertFiscalTreatmentApproved.mockImplementationOnce(() => undefined);
     paymentsController.createPendingSale.mockImplementation(async (req, res) => {
       const id = '8'.repeat(24);
       invoices.push({
@@ -979,5 +1107,43 @@ describe('Restaurant bill service', () => {
         modifiers: [],
       }],
     })).toThrow(expect.objectContaining({ code: 'RESTAURANT_BILL_LINE_INVALID' }));
+  });
+
+  test('applies a manager-approved comp as a full line discount and blocks pending actions', () => {
+    const [compedLine] = billService.buildCheckoutLines({
+      items: [{
+        id: '6'.repeat(24),
+        status: 'sent',
+        productId: '4'.repeat(24),
+        name: 'Tea',
+        sku: 'TEA',
+        quantity: 2,
+        unitPrice: '500',
+        taxRate: '18',
+        modifiers: [{ name: 'Large', priceAdjustment: '100' }],
+        comped: true,
+        compReason: 'Service recovery',
+      }],
+    });
+
+    expect(compedLine).toMatchObject({
+      unitPrice: 600,
+      discountPct: 100,
+      comped: true,
+      compReason: 'Service recovery',
+    });
+    expect(() => billService.buildCheckoutLines({
+      items: [{
+        id: '7'.repeat(24),
+        status: 'sent',
+        productId: '4'.repeat(24),
+        name: 'Tea',
+        quantity: 1,
+        unitPrice: '500',
+        taxRate: '18',
+        modifiers: [],
+        actionApproval: { status: 'pending' },
+      }],
+    })).toThrow(expect.objectContaining({ code: 'RESTAURANT_ITEM_ACTION_APPROVAL_PENDING' }));
   });
 });

@@ -38,11 +38,11 @@ function committedUnitCost(commitment, level, product) {
   return Number(parsed.toFixed(6));
 }
 
-function toStockQuantity(quantity, unit) {
+function toStockQuantity(quantity, unit, errorCode = 'RESTAURANT_RECIPE_UNIT_INVALID') {
   try {
     return toBaseQuantity(quantity, unit);
   } catch (error) {
-    throw inventoryError('RESTAURANT_RECIPE_UNIT_INVALID', error.message, 400);
+    throw inventoryError(errorCode, error.message, 400);
   }
 }
 
@@ -78,7 +78,7 @@ async function lockStockLevel(tx, companyId, productId, warehouseId) {
 function groupComponents(components) {
   const grouped = new Map();
   for (const component of components) {
-    const key = `${component.orderItemId}:${component.productId}:${component.warehouseId}:${component.sourceType}:${component.purchaseUnitCode || ''}`;
+    const key = `${component.orderItemId}:${component.productId}:${component.warehouseId}:${component.sourceType}`;
     const current = grouped.get(key);
     if (current) {
       current.quantity += component.quantity;
@@ -89,6 +89,203 @@ function groupComponents(components) {
   return [...grouped.values()];
 }
 
+async function getMenuStockAvailability(db, {
+  companyId,
+  registerId,
+  menuItems,
+  inventorySettings,
+}) {
+  const trackedItems = menuItems.filter((item) => item.classification !== 'service' && (
+    item.stockMode === 'recipe'
+    || item.stockMode === 'goods'
+    || Boolean(item.barMeasure)
+    || (item.classification === 'goods' && item.stockMode === 'none')
+  ));
+  const statusByItemId = new Map(menuItems.map((item) => [item.id, {
+    status: 'not_tracked',
+    blocksOrder: false,
+  }]));
+  if (!trackedItems.length) {
+    return menuItems.map((item) => ({
+      ...item,
+      stockAvailability: statusByItemId.get(item.id),
+    }));
+  }
+
+  const recipeItemIds = trackedItems
+    .filter((item) => item.stockMode === 'recipe')
+    .map((item) => item.id);
+  const recipeIngredients = recipeItemIds.length
+    ? trackedItems.flatMap((item) => item.stockMode === 'recipe'
+      ? (Array.isArray(item.recipeIngredients) ? item.recipeIngredients : [])
+        .map((ingredient) => ({ ...ingredient, menuItemId: item.id }))
+      : [])
+    : [];
+  const productIds = [...new Set([
+    ...trackedItems.map((item) => (
+      item.stockMode === 'goods'
+        || (item.classification === 'goods' && item.stockMode === 'none')
+        ? item.productId
+        : null
+    )),
+    ...recipeIngredients.map((ingredient) => ingredient.productId),
+    ...trackedItems.map((item) => item.barMeasure?.stockProductId),
+  ].filter(Boolean))];
+  const validRegisterId = ID_PATTERN.test(String(registerId || ''));
+  const [register, products] = await Promise.all([
+    validRegisterId
+      ? db.posRegister.findFirst({
+        where: { id: registerId, companyId },
+        select: { branchId: true },
+      })
+      : null,
+    productIds.length
+      ? db.product.findMany({
+        where: { companyId, id: { in: productIds }, isActive: true, isArchived: false },
+        select: { id: true, name: true, unit: true, customFields: true, isStockable: true },
+      })
+      : [],
+  ]);
+  const productsById = new Map(products.map((product) => [product.id, product]));
+  const warehouseOverrides = inventorySettings?.stationWarehouseOverrides
+    && typeof inventorySettings.stationWarehouseOverrides === 'object'
+    && !Array.isArray(inventorySettings.stationWarehouseOverrides)
+    ? inventorySettings.stationWarehouseOverrides
+    : {};
+  const requirementsByItemId = new Map();
+  const levelKeys = new Set();
+  const shortageMode = inventorySettings?.recipeShortageMode || 'block';
+
+  const addRequirement = (itemId, productId, warehouseId, quantity, hardBlock) => {
+    const key = `${productId}:${warehouseId}`;
+    const requirements = requirementsByItemId.get(itemId) || [];
+    const existing = requirements.find((requirement) => requirement.key === key);
+    if (existing) {
+      existing.quantity = Number((existing.quantity + quantity).toFixed(6));
+      existing.hardBlock = existing.hardBlock || hardBlock;
+    } else {
+      requirements.push({ key, productId, warehouseId, quantity, hardBlock });
+    }
+    requirementsByItemId.set(itemId, requirements);
+    levelKeys.add(key);
+  };
+
+  for (const item of trackedItems) {
+    const warehouseId = String(warehouseOverrides[item.stationId || ''] || register?.branchId || '');
+    if (!ID_PATTERN.test(warehouseId)) {
+      statusByItemId.set(item.id, {
+        status: 'setup_required',
+        blocksOrder: true,
+        reason: 'Assign an active stock warehouse to the register or preparation station.',
+      });
+      continue;
+    }
+    let setupRequired = false;
+    let setupReason = null;
+    if (item.stockMode === 'recipe') {
+      const ingredients = Array.isArray(item.recipeIngredients) ? item.recipeIngredients : [];
+      if (!ingredients.length) {
+        setupRequired = true;
+        setupReason = 'Add at least one valid recipe ingredient.';
+      }
+      for (const ingredient of ingredients) {
+        const product = productsById.get(ingredient.productId);
+        if (!product || product.isStockable === false) {
+          setupRequired = true;
+          setupReason = 'The recipe contains an inactive or non-stockable ingredient.';
+          break;
+        }
+        try {
+          const unit = resolvePurchaseUnit(product, ingredient.unitCode);
+          const quantity = toStockQuantity(decimal(ingredient.quantity), unit);
+          addRequirement(item.id, product.id, warehouseId, quantity, false);
+        } catch (error) {
+          setupRequired = true;
+          setupReason = error.message;
+          break;
+        }
+      }
+    }
+    if (item.barMeasure) {
+      const product = productsById.get(item.barMeasure.stockProductId);
+      const servingVolume = Number(item.barMeasure.servingVolume);
+      if (!item.barMeasure.stockProductId || !product || product.isStockable === false
+        || !Number.isFinite(servingVolume) || servingVolume <= 0
+        || item.barMeasure.needsSetup === true
+        || (item.barMeasure.bottleVolume != null && servingVolume > Number(item.barMeasure.bottleVolume))) {
+        setupRequired = true;
+        setupReason = setupReason || 'Complete the bar measure stock configuration.';
+      } else {
+        addRequirement(item.id, product.id, warehouseId, servingVolume, false);
+      }
+    }
+    const sellsStockedGoods = item.stockMode === 'goods'
+      || (item.classification === 'goods' && item.stockMode === 'none');
+    if (sellsStockedGoods) {
+      const product = productsById.get(item.productId);
+      if (!product) {
+        setupRequired = true;
+        setupReason = setupReason || 'The menu product is not an active stock product.';
+      } else if (product.isStockable !== false) {
+        addRequirement(item.id, product.id, warehouseId, 1, true);
+      }
+    }
+    if (setupRequired) {
+      statusByItemId.set(item.id, {
+        status: 'setup_required',
+        blocksOrder: true,
+        reason: setupReason || 'Complete the menu item stock configuration.',
+      });
+    }
+  }
+
+  const levelPairs = [...levelKeys].map((key) => key.split(':'));
+  const productIdsWithLevels = [...new Set(levelPairs.map(([productId]) => productId))];
+  const warehouseIds = [...new Set(levelPairs.map(([, warehouseId]) => warehouseId))];
+  const levels = productIdsWithLevels.length
+    ? await db.stockLevel.findMany({
+      where: {
+        companyId,
+        productId: { in: productIdsWithLevels },
+        warehouseId: { in: warehouseIds },
+      },
+      select: { productId: true, warehouseId: true, qtyOnHand: true, qtyReserved: true },
+    })
+    : [];
+  const levelsByKey = new Map(levels.map((level) => [
+    `${level.productId}:${level.warehouseId}`,
+    level,
+  ]));
+
+  for (const item of trackedItems) {
+    if (statusByItemId.get(item.id)?.status === 'setup_required') continue;
+    const requirements = requirementsByItemId.get(item.id) || [];
+    if (!requirements.length) {
+      statusByItemId.set(item.id, { status: 'not_tracked', blocksOrder: false });
+      continue;
+    }
+    let shortage = false;
+    let blocksOrder = false;
+    for (const requirement of requirements) {
+      const level = levelsByKey.get(requirement.key);
+      const available = Number(level?.qtyOnHand || 0) - Number(level?.qtyReserved || 0);
+      if (available < requirement.quantity) {
+        shortage = true;
+        blocksOrder = blocksOrder || requirement.hardBlock || shortageMode === 'block';
+      }
+    }
+    statusByItemId.set(item.id, {
+      status: shortage ? 'shortage' : 'available',
+      blocksOrder,
+    });
+  }
+
+  return menuItems.map((item) => ({
+    ...item,
+    stockAvailability: statusByItemId.get(item.id),
+  }));
+}
+
 async function prepareRoundCommitments(tx, {
   companyId,
   order,
@@ -96,9 +293,17 @@ async function prepareRoundCommitments(tx, {
   actor,
   stockApprovalReason,
 }) {
-  const menuProductIds = [...new Set(items.map((item) => item.productId))];
+  const stockItems = items.flatMap((item) => Array.isArray(item.comboComponents) && item.comboComponents.length
+    ? item.comboComponents.map((component) => ({
+      ...component,
+      id: item.id,
+      quantity: Number(item.quantity) * Number(component.quantity),
+      modifierStockEffects: [],
+    }))
+    : [item]);
+  const menuProductIds = [...new Set(stockItems.map((item) => item.productId))];
   if (!menuProductIds.length) return { warnings: [], commitments: [] };
-  const [menuItems, settings, register, company] = await Promise.all([
+  const [menuItems, settings, register] = await Promise.all([
     tx.restaurantMenuItem.findMany({
       where: { companyId, productId: { in: menuProductIds }, isAvailable: true },
     }),
@@ -107,7 +312,6 @@ async function prepareRoundCommitments(tx, {
       where: { id: order.registerId, companyId },
       select: { branchId: true },
     }),
-    tx.company.findUnique({ where: { id: companyId }, select: { ebmEnabled: true } }),
   ]);
   const menuByProductId = new Map(menuItems.map((item) => [item.productId, item]));
   const menuItemIds = menuItems.map((item) => item.id);
@@ -125,7 +329,19 @@ async function prepareRoundCommitments(tx, {
   const ingredientProductIds = [...new Set([
     ...recipeIngredients.map((ingredient) => ingredient.productId),
     ...menuItems.map((item) => item.barStockProductId).filter(Boolean),
-    ...items.filter((item) => menuByProductId.get(item.productId)?.stockMode === 'goods').map((item) => item.productId),
+    ...stockItems.filter((item) => {
+      const menuItem = menuByProductId.get(item.productId);
+      const stockMode = item.stockMode || menuItem?.stockMode;
+      return stockMode === 'goods'
+        || (item.classification === 'goods' && stockMode === 'none');
+    }).map((item) => item.productId),
+    ...stockItems.flatMap((item) => Array.isArray(item.recipeIngredients)
+      ? item.recipeIngredients.map((ingredient) => ingredient.productId)
+      : []),
+    ...stockItems.map((item) => item.barStockProductId).filter(Boolean),
+    ...stockItems.flatMap((item) => Array.isArray(item.modifierStockEffects)
+      ? item.modifierStockEffects.map((effect) => effect.productId)
+      : []),
   ])];
   const stockProducts = ingredientProductIds.length
     ? await tx.product.findMany({
@@ -140,18 +356,38 @@ async function prepareRoundCommitments(tx, {
   const defaultWarehouseId = String(register?.branchId || '');
   const components = [];
 
-  for (const item of items) {
+  for (const item of stockItems) {
     const menuItem = menuByProductId.get(item.productId);
     if (!menuItem) throw inventoryError('RESTAURANT_MENU_ITEM_UNAVAILABLE', 'A sent item is no longer available on the Restaurant menu.');
+    if (item.classification === 'service') continue;
     const warehouseId = String(overrides[menuItem.station] || defaultWarehouseId);
-    const itemRecipes = recipesByMenuItemId.get(menuItem.id) || [];
+    const itemRecipes = Array.isArray(item.recipeIngredients)
+      ? item.recipeIngredients
+      : (recipesByMenuItemId.get(menuItem.id) || []);
+    const modifierStockEffects = Array.isArray(item.modifierStockEffects) ? item.modifierStockEffects : [];
+    const barStockProductId = item.barStockProductId === undefined
+      ? menuItem.barStockProductId
+      : item.barStockProductId;
+    const barPurchaseUnitCode = item.barPurchaseUnitCode === undefined
+      ? menuItem.barPurchaseUnitCode
+      : item.barPurchaseUnitCode;
+    const barServingVolume = item.barServingVolume === undefined
+      ? menuItem.barServingVolume
+      : item.barServingVolume;
+    const barServingUnit = item.barServingUnit === undefined
+      ? menuItem.barServingUnit
+      : item.barServingUnit;
+    const stockMode = item.stockMode || menuItem.stockMode;
     const requiresWarehouse = itemRecipes.length > 0
-      || Boolean(menuItem.barStockProductId)
-      || (company?.ebmEnabled && menuItem.stockMode === 'goods');
+      || modifierStockEffects.length > 0
+      || Boolean(barStockProductId)
+      || stockMode === 'goods'
+      || (item.classification === 'goods' && stockMode === 'none');
     if (requiresWarehouse && !ID_PATTERN.test(warehouseId)) {
       throw inventoryError('POS_REGISTER_WAREHOUSE_REQUIRED', 'Assign a stock warehouse to this register or preparation station before sending this order.');
     }
 
+    const baseRecipeByProductId = new Map();
     for (const recipe of itemRecipes) {
       const product = productById.get(recipe.productId);
       if (!product || product.isStockable === false) {
@@ -163,29 +399,85 @@ async function prepareRoundCommitments(tx, {
       } catch (error) {
         throw inventoryError('RESTAURANT_RECIPE_UNIT_INVALID', error.message, 400);
       }
+      const baseQuantity = toStockQuantity(decimal(recipe.quantity), purchaseUnit);
+      baseRecipeByProductId.set(
+        product.id,
+        Number(((baseRecipeByProductId.get(product.id) || 0) + baseQuantity).toFixed(6)),
+      );
+    }
+
+    const additionsByProductId = new Map();
+    const removalsByProductId = new Map();
+    for (const effect of modifierStockEffects) {
+      const product = productById.get(effect.productId);
+      const quantity = Number(effect.quantity);
+      const effectType = String(effect.effectType || '').trim().toLowerCase();
+      if (!product || product.isStockable === false
+        || !Number.isFinite(quantity) || quantity <= 0
+        || !['consume', 'remove'].includes(effectType)) {
+        throw inventoryError('RESTAURANT_MODIFIER_STOCK_EFFECT_INVALID', 'A selected modifier has an invalid or unavailable stock effect.', 409);
+      }
+      let purchaseUnit;
+      try {
+        purchaseUnit = resolvePurchaseUnit(product, effect.unitCode);
+      } catch (error) {
+        throw inventoryError('RESTAURANT_MODIFIER_STOCK_UNIT_INVALID', error.message, 400);
+      }
+      const baseQuantity = toStockQuantity(quantity, purchaseUnit, 'RESTAURANT_MODIFIER_STOCK_UNIT_INVALID');
+      const target = effectType === 'remove' ? removalsByProductId : additionsByProductId;
+      target.set(
+        product.id,
+        Number(((target.get(product.id) || 0) + baseQuantity).toFixed(6)),
+      );
+    }
+
+    for (const [productId, removeQuantity] of removalsByProductId) {
+      const baseQuantity = baseRecipeByProductId.get(productId) || 0;
+      if (removeQuantity > baseQuantity + 0.000001) {
+        throw inventoryError(
+          'RESTAURANT_MODIFIER_REMOVAL_EXCEEDS_RECIPE',
+          'A selected modifier removes more stock than the menu item recipe contains.',
+          409,
+        );
+      }
+      baseRecipeByProductId.set(productId, Math.max(0, Number((baseQuantity - removeQuantity).toFixed(6))));
+    }
+
+    for (const productId of new Set([
+      ...baseRecipeByProductId.keys(),
+      ...additionsByProductId.keys(),
+    ])) {
+      const quantityPerItem = Number(
+        ((baseRecipeByProductId.get(productId) || 0) + (additionsByProductId.get(productId) || 0)).toFixed(6),
+      );
+      if (quantityPerItem <= 0) continue;
+      const product = productById.get(productId);
+      if (!product || product.isStockable === false) {
+        throw inventoryError('RESTAURANT_MODIFIER_STOCK_PRODUCT_NOT_FOUND', 'A modifier stock product is no longer active and stockable.', 409);
+      }
       components.push({
         orderId: order.id,
         orderItemId: item.id,
-        productId: product.id,
+        productId,
         productName: product.name,
         warehouseId,
         station: menuItem.station,
         sourceType: 'recipe',
-        quantity: toStockQuantity(decimal(recipe.quantity) * Number(item.quantity), purchaseUnit),
+        quantity: Number((quantityPerItem * Number(item.quantity)).toFixed(6)),
       });
     }
 
-    if (menuItem.barStockProductId) {
-      const product = productById.get(menuItem.barStockProductId);
-      const servingVolume = Number(menuItem.barServingVolume);
+    if (barStockProductId) {
+      const product = productById.get(barStockProductId);
+      const servingVolume = Number(barServingVolume);
       let bottleUnit;
       try {
-        bottleUnit = resolvePurchaseUnit(product, menuItem.barPurchaseUnitCode);
+        bottleUnit = resolvePurchaseUnit(product, barPurchaseUnitCode);
       } catch (error) {
         throw inventoryError('RESTAURANT_BAR_PURCHASE_UNIT_INVALID', error.message, 400);
       }
       if (!product || product.isStockable === false || !Number.isFinite(servingVolume) || servingVolume <= 0
-        || String(menuItem.barServingUnit || '').toLowerCase() !== String(product.unit || '').toLowerCase()
+        || String(barServingUnit || '').toLowerCase() !== String(product.unit || '').toLowerCase()
         || bottleUnit.code === 'base' || servingVolume > bottleUnit.baseQuantity) {
         throw inventoryError('RESTAURANT_BAR_MEASURE_SETUP_REQUIRED', 'Complete the bar measure stock product, serving volume, and matching base unit before sending this item.');
       }
@@ -208,15 +500,16 @@ async function prepareRoundCommitments(tx, {
       });
     }
 
-    if (company?.ebmEnabled && menuItem.stockMode === 'goods') {
+    if (stockMode === 'goods'
+      || (item.classification === 'goods' && stockMode === 'none')) {
       const product = productById.get(item.productId);
       if (!product || product.isStockable === false) continue;
       const level = await lockStockLevel(tx, companyId, product.id, warehouseId);
       const available = Number(level.qtyOnHand || 0) - Number(level.qtyReserved || 0);
       if (available < Number(item.quantity)) {
         throw inventoryError(
-          'RESTAURANT_EBM_GOODS_STOCK_SHORTAGE',
-          `${product.name} has insufficient stock for a fiscal sale. Ask a manager to record the stock adjustment, then retry.`,
+          'RESTAURANT_GOODS_STOCK_SHORTAGE',
+          `${product.name} has insufficient stock for this goods sale. Ask a manager to record the stock adjustment, then retry.`,
         );
       }
     }
@@ -224,7 +517,7 @@ async function prepareRoundCommitments(tx, {
 
   const commitments = groupComponents(components);
   const warnings = [];
-  const shortageMode = settings?.recipeShortageMode || 'warn';
+  const shortageMode = settings?.recipeShortageMode || 'block';
   const approvalReason = String(stockApprovalReason || '').normalize('NFKC').trim();
   for (const commitment of commitments) {
     const level = await lockStockLevel(tx, companyId, commitment.productId, commitment.warehouseId);
@@ -471,6 +764,7 @@ async function closeOrderCommitments(tx, { companyId, orderId, actorId }) {
 
 module.exports = {
   closeOrderCommitments,
+  getMenuStockAvailability,
   prepareRoundCommitments,
   voidItemCommitments,
 };

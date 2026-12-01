@@ -96,10 +96,20 @@ exports.saveHardwareSettings = async (req, res, next) => {
             companyId,
             agent: { registerId: scope === 'register' ? key : undefined, status: 'active', revokedAt: null },
           },
-          select: { id: true },
+          select: { id: true, role: true },
         });
         if (validPrinters.length !== new Set(printerIds).size) {
           return res.status(400).json({ success: false, code: 'PRINT_PRINTER_ROLE_INVALID', message: 'Printer roles must reference active printers assigned to this register.' });
+        }
+        const printerById = new Map(validPrinters.map((printer) => [printer.id.toLowerCase(), printer]));
+        const stationRoleMismatch = Object.entries(printerRoles).some(([role, printerId]) => (
+          ['kitchen', 'bar', 'grill'].includes(role)
+          && typeof printerId === 'string'
+          && /^[a-f\d]{24}$/i.test(printerId)
+          && printerById.get(printerId.toLowerCase())?.role !== role
+        ));
+        if (stationRoleMismatch) {
+          return res.status(400).json({ success: false, code: 'PRINT_PRINTER_STATION_ROLE_MISMATCH', message: 'Kitchen, Bar, and Grill printer assignments must use a printer configured for that same station.' });
         }
       }
     }

@@ -3,10 +3,15 @@ const Product = require('../models/Product');
 const Warehouse = require('../models/Warehouse');
 const StockSerialNumber = require('../models/StockSerialNumber');
 const StockMovement = require('../models/StockMovement');
+const { dbClient } = require('../lib/prisma');
+const { isValidExpiryDate } = require('../services/pharmacyBatchSafetyService');
+const { parseBoundedPage, QuerySafetyError } = require('../utils/querySafety');
+const { getReadContext } = require('../lib/readContext');
 
 const STOCK_BATCH_LIST_SELECT = [
   '_id', 'company', 'batchNo', 'product', 'warehouse', 'qtyReceived', 'qtyOnHand',
-  'unitCost', 'manufactureDate', 'expiryDate', 'lotNumber', 'recallStatus', 'isQuarantined', 'notes',
+  'unitCost', 'manufactureDate', 'expiryDate', 'lotNumber', 'recallStatus', 'isQuarantined', 'quarantineReason', 'notes',
+  'pharmacyPriceCeiling',
   'createdAt', 'updatedAt'
 ].join(' ');
 
@@ -14,7 +19,7 @@ const STOCK_BATCH_LIST_SELECT = [
 exports.getStockBatches = async (req, res, next) => {
   try {
     const companyId = req.user.company._id;
-    const { product, warehouse, search, isQuarantined, recallStatus, page = 1, limit = 50 } = req.query;
+    const { product, warehouse, search, isQuarantined, recallStatus, page = 1, limit = 50, expiryPriority } = req.query;
 
     const query = { company: companyId };
 
@@ -31,15 +36,19 @@ exports.getStockBatches = async (req, res, next) => {
     }
 
     const skip = (parseInt(page) - 1) * parseInt(limit);
+    const pageSize = parseInt(limit);
+    const batchSort = expiryPriority === 'true'
+      ? { expiryDate: { sort: 'asc', nulls: 'last' }, createdAt: -1 }
+      : { createdAt: -1 };
 
     const [batches, total] = await Promise.all([
       StockBatch.find(query)
         .select(STOCK_BATCH_LIST_SELECT)
-        .populate('product', 'name sku trackingType')
+        .populate('product', 'name sku trackingType customFields')
         .populate('warehouse', 'name code')
-        .sort({ createdAt: -1 })
+        .sort(batchSort)
         .skip(skip)
-        .limit(parseInt(limit))
+        .limit(pageSize)
         .lean(),
       StockBatch.countDocuments(query)
     ]);
@@ -64,7 +73,7 @@ exports.getStockBatch = async (req, res, next) => {
   try {
     const companyId = req.user.company._id;
     const batch = await StockBatch.findOne({ _id: req.params.id, company: companyId })
-      .populate('product', 'name sku trackingType unit')
+      .populate('product', 'name sku trackingType unit customFields')
       .populate('warehouse', 'name code')
       .populate('grn', 'referenceNo receivedDate')
       .lean();
@@ -94,8 +103,11 @@ exports.createStockBatch = async (req, res, next) => {
     if (!productDoc) {
       return res.status(404).json({ success: false, message: 'Product not found' });
     }
-    if (productDoc.trackingType !== 'batch') {
+    if (productDoc.trackingType !== 'batch' && !productDoc.trackBatch) {
       return res.status(400).json({ success: false, message: 'Product does not track batches' });
+    }
+    if (productDoc.customFields?.pharmacy && !isValidExpiryDate(expiryDate)) {
+      return res.status(422).json({ success: false, code: 'PHARMACY_BATCH_EXPIRY_REQUIRED', message: 'A valid expiry date is required for every Pharmacy batch.' });
     }
     if (manufactureDate && expiryDate && new Date(expiryDate) <= new Date(manufactureDate)) {
       return res.status(422).json({ success: false, code: 'BATCH_EXPIRY_INVALID', message: 'Expiry date must be after manufacture date.' });
@@ -140,7 +152,7 @@ exports.createStockBatch = async (req, res, next) => {
     });
 
     await batch.populate([
-      { path: 'product', select: 'name sku trackingType' },
+      { path: 'product', select: 'name sku trackingType customFields' },
       { path: 'warehouse', select: 'name code' },
       { path: 'grn', select: 'referenceNo' }
     ]);
@@ -155,13 +167,16 @@ exports.createStockBatch = async (req, res, next) => {
 exports.updateStockBatch = async (req, res, next) => {
   try {
     const companyId = req.user.company._id;
-    const { batchNo, qtyOnHand, unitCost, manufactureDate, expiryDate, lotNumber, recallStatus, isQuarantined, notes } = req.body;
+    const { batchNo, qtyOnHand, unitCost, manufactureDate, expiryDate, lotNumber, recallStatus, isQuarantined, notes, pharmacyPriceCeiling } = req.body;
 
     let batch = await StockBatch.findOne({ _id: req.params.id, company: companyId });
 
     if (!batch) {
       return res.status(404).json({ success: false, message: 'Batch not found' });
     }
+
+    const productDoc = await Product.findOne({ _id: batch.product, company: companyId }).select('customFields trackingType trackBatch').lean();
+    const isPharmacyMedicine = Boolean(productDoc?.customFields?.pharmacy);
 
     if (qtyOnHand !== undefined && Number(qtyOnHand) !== Number(batch.qtyOnHand)) {
       return res.status(400).json({
@@ -178,11 +193,24 @@ exports.updateStockBatch = async (req, res, next) => {
     }
     const nextManufactureDate = manufactureDate !== undefined ? manufactureDate : batch.manufactureDate;
     const nextExpiryDate = expiryDate !== undefined ? expiryDate : batch.expiryDate;
+    if (isPharmacyMedicine && ((productDoc.trackingType !== 'batch' && !productDoc.trackBatch) || !isValidExpiryDate(nextExpiryDate))) {
+      return res.status(422).json({ success: false, code: 'PHARMACY_BATCH_EXPIRY_REQUIRED', message: 'A Pharmacy batch must retain batch tracking and a valid expiry date.' });
+    }
     if (nextManufactureDate && nextExpiryDate && new Date(nextExpiryDate) <= new Date(nextManufactureDate)) {
       return res.status(422).json({ success: false, code: 'BATCH_EXPIRY_INVALID', message: 'Expiry date must be after manufacture date.' });
     }
     if (recallStatus !== undefined && !['active', 'recalled', 'closed'].includes(String(recallStatus).toLowerCase())) {
       return res.status(422).json({ success: false, code: 'BATCH_RECALL_STATUS_INVALID', message: 'Recall status must be active, recalled, or closed.' });
+    }
+    if (pharmacyPriceCeiling !== undefined) {
+      if (!isPharmacyMedicine) {
+        return res.status(422).json({ success: false, code: 'PHARMACY_PRICE_PRODUCT_REQUIRED', message: 'A Pharmacy price ceiling can only be set for a product configured as a Pharmacy medicine.' });
+      }
+      const value = pharmacyPriceCeiling == null || pharmacyPriceCeiling === '' ? null : Number(pharmacyPriceCeiling);
+      if (value != null && (!Number.isFinite(value) || value <= 0 || value > 1_000_000_000 || Math.abs(value * 100 - Math.round(value * 100)) > 0.000001)) {
+        return res.status(422).json({ success: false, code: 'PHARMACY_BATCH_PRICE_CEILING_INVALID', message: 'Enter a positive regulated ceiling in RWF with up to two decimal places, or clear the field.' });
+      }
+      batch.pharmacyPriceCeiling = value;
     }
 
     // Update fields
@@ -196,7 +224,7 @@ exports.updateStockBatch = async (req, res, next) => {
     await batch.save();
 
     await batch.populate([
-      { path: 'product', select: 'name sku trackingType' },
+      { path: 'product', select: 'name sku trackingType customFields' },
       { path: 'warehouse', select: 'name code' },
       { path: 'grn', select: 'referenceNo' }
     ]);
@@ -260,7 +288,7 @@ exports.getExpiringBatches = async (req, res, next) => {
     if (warehouse) query.warehouse = warehouse;
 
     const batches = await StockBatch.find(query)
-      .populate('product', 'name sku')
+        .populate('product', 'name sku customFields')
       .populate('warehouse', 'name code')
       .sort({ expiryDate: 1 })
       .lean();
@@ -285,11 +313,30 @@ exports.quarantineStockBatch = async (req, res, next) => {
       });
     }
 
+    const current = await StockBatch.findOne({ _id: req.params.id, company: companyId });
+    if (!current) return res.status(404).json({ success: false, message: 'Batch not found' });
+    if (!isQuarantined && current.quarantineReason === 'temperature_excursion') {
+      return res.status(409).json({
+        success: false,
+        code: 'PHARMACY_COLD_CHAIN_REVIEW_REQUIRED',
+        message: 'This batch was held after a cold-chain excursion. Resolve the storage-unit review before releasing it.',
+      });
+    }
+    if (!isQuarantined && String(current.recallStatus || '').toLowerCase() === 'recalled') {
+      return res.status(409).json({
+        success: false,
+        code: 'BATCH_RECALL_CLEARANCE_REQUIRED',
+        message: 'Clear the batch recall before removing quarantine.',
+      });
+    }
     const batch = await StockBatch.findOneAndUpdate(
       { _id: req.params.id, company: companyId },
-      { $set: { isQuarantined } },
+      { $set: {
+        isQuarantined,
+        quarantineReason: isQuarantined ? 'manual' : null,
+      } },
       { new: true }
-    ).populate('product', 'name sku');
+    ).populate('product', 'name sku customFields');
 
     if (!batch) {
       return res.status(404).json({ success: false, message: 'Batch not found' });
@@ -305,6 +352,7 @@ exports.setBatchRecall = async (req, res, next) => {
   try {
     const companyId = req.user.company._id;
     const recallStatus = String(req.body?.recallStatus || '').trim().toLowerCase();
+    const reason = String(req.body?.reason || '').trim();
     if (!['active', 'recalled', 'closed'].includes(recallStatus)) {
       return res.status(422).json({
         success: false,
@@ -312,11 +360,37 @@ exports.setBatchRecall = async (req, res, next) => {
         message: 'Recall status must be active, recalled, or closed.',
       });
     }
+    if (reason.length < 3 || reason.length > 500) {
+      return res.status(422).json({
+        success: false,
+        code: 'BATCH_RECALL_REASON_REQUIRED',
+        message: 'Enter a recall or recall-clear reason between 3 and 500 characters.',
+      });
+    }
+    const actorId = req.user?.id || req.user?._id;
+    if (!actorId) {
+      return res.status(403).json({
+        success: false,
+        code: 'BATCH_RECALL_ACTOR_REQUIRED',
+        message: 'An authenticated user is required to change batch recall status.',
+      });
+    }
+    const batchFilter = { _id: req.params.id, company: companyId };
+    const existing = await StockBatch.findOne(batchFilter);
+    if (!existing) return res.status(404).json({ success: false, message: 'Batch not found' });
+    const notes = [
+      String(existing.notes || '').trim(),
+      `Recall status set to ${recallStatus} by ${actorId}: ${reason}`,
+    ].filter(Boolean).join('\n').slice(-2000);
     const batch = await StockBatch.findOneAndUpdate(
-      { _id: req.params.id, company: companyId },
-      { $set: { recallStatus, ...(recallStatus === 'recalled' ? { isQuarantined: true } : {}) } },
+      batchFilter,
+      { $set: {
+        recallStatus,
+        notes,
+        ...(recallStatus === 'recalled' ? { isQuarantined: true, quarantineReason: 'recall' } : {}),
+      } },
       { new: true },
-    ).populate('product', 'name sku');
+    ).populate('product', 'name sku customFields');
     if (!batch) return res.status(404).json({ success: false, message: 'Batch not found' });
     return res.status(200).json({ success: true, data: batch });
   } catch (error) {
@@ -326,9 +400,18 @@ exports.setBatchRecall = async (req, res, next) => {
 
 exports.getStockBatchGenealogy = async (req, res, next) => {
   try {
+    const queryLimit = Math.max(1, Math.min(500, getReadContext().maxRows));
+    const requestedPage = parseBoundedPage(req.query || {}, {
+      defaultPage: 1,
+      defaultLimit: Math.min(100, queryLimit),
+      maxLimit: queryLimit,
+    });
+    if (!Number.isSafeInteger(requestedPage.skip)) {
+      throw new QuerySafetyError('page is outside the supported range', 'QUERY_PARAMETER_INVALID', 400);
+    }
     const companyId = req.user.company._id;
     const batch = await StockBatch.findOne({ _id: req.params.id, company: companyId })
-      .populate('product', 'name sku trackingType')
+      .populate('product', 'name sku trackingType customFields')
       .populate('warehouse', 'name code')
       .populate('grn', 'referenceNo receivedDate')
       .lean();
@@ -337,15 +420,92 @@ exports.getStockBatchGenealogy = async (req, res, next) => {
       company: companyId,
       product: batch.product?._id || batch.product,
       warehouse: batch.warehouse?._id || batch.warehouse,
-    }).sort({ createdAt: 1 }).select('type quantity balanceAfter referenceNumber description batchNumber createdAt').lean();
+    }).sort({ createdAt: 1 }).select('type quantity balanceAfter referenceNumber description batchNumber referenceDocument referenceModel referenceType movementDate createdAt').lean();
+    const allocationClient = dbClient().invoiceLineBatchAllocation;
+    const totalAllocations = await allocationClient.count({
+      where: { companyId: String(companyId), stockBatchId: String(batch._id) },
+    });
+    const totalPages = Math.max(1, Math.ceil(totalAllocations / requestedPage.limit));
+    const page = Math.min(requestedPage.page, totalPages);
+    const batchAllocations = await allocationClient.findMany({
+      where: { companyId: String(companyId), stockBatchId: String(batch._id) },
+      include: {
+        invoice: {
+          select: {
+            id: true,
+            referenceNo: true,
+            invoiceDate: true,
+            status: true,
+            customerName: true,
+            client: { select: { id: true, name: true, phoneNormalized: true, contact: true } },
+          },
+        },
+        invoiceLine: { select: { id: true, productName: true, qty: true, unit: true } },
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      skip: (page - 1) * requestedPage.limit,
+      take: requestedPage.limit,
+    });
+    const openingAndMovements = movements.filter((movement) =>
+      String(movement.batchNumber || '').toUpperCase().includes(String(batch.batchNo || '').toUpperCase()));
+    const invoiceSales = openingAndMovements.filter((movement) => (
+        String(movement.referenceModel || '').toLowerCase() === 'invoice'
+        && String(movement.referenceType || '').toLowerCase() === 'invoice'
+        && movement.referenceDocument
+      ));
+    const candidateInvoiceIds = [...new Set(invoiceSales.map((movement) => String(movement.referenceDocument)))];
+    const linkedInvoiceIds = new Set();
+    for (let offset = 0; offset < candidateInvoiceIds.length; offset += queryLimit) {
+      const invoiceIds = candidateInvoiceIds.slice(offset, offset + queryLimit);
+      const linkedAllocations = await allocationClient.findMany({
+        where: {
+          companyId: String(companyId),
+          stockBatchId: String(batch._id),
+          invoiceId: { in: invoiceIds },
+        },
+        select: { invoiceId: true },
+        take: invoiceIds.length,
+      });
+      linkedAllocations.forEach((allocation) => linkedInvoiceIds.add(String(allocation.invoiceId)));
+    }
+    const unlinkedInvoiceSales = invoiceSales
+      .filter((movement) => !linkedInvoiceIds.has(String(movement.referenceDocument)))
+      .map((movement) => ({
+        invoiceId: String(movement.referenceDocument),
+        invoiceNumber: movement.referenceNumber || null,
+        movementDate: movement.movementDate || movement.createdAt,
+        batchNumberText: movement.batchNumber,
+      }));
     return res.status(200).json({
       success: true,
       data: {
         batch,
         genealogy: {
           receipt: batch.grn || null,
-          openingAndMovements: movements.filter((movement) =>
-            String(movement.batchNumber || '').toUpperCase().includes(String(batch.batchNo || '').toUpperCase())),
+          openingAndMovements,
+          unlinkedInvoiceSales,
+          soldToCustomers: batchAllocations.map((allocation) => ({
+            invoiceId: allocation.invoice.id,
+            invoiceNumber: allocation.invoice.referenceNo,
+            invoiceDate: allocation.invoice.invoiceDate,
+            invoiceStatus: allocation.invoice.status,
+            customerName: allocation.invoice.client?.name || allocation.invoice.customerName || 'Walk-in customer',
+            customerPhone: allocation.invoice.client?.phoneNormalized
+              || allocation.invoice.client?.contact?.phone
+              || allocation.invoice.client?.contact?.mobile
+              || null,
+            productName: allocation.invoiceLine.productName,
+            invoiceLineQuantity: String(allocation.invoiceLine.qty),
+            batchQuantity: String(allocation.quantity),
+            batchNo: allocation.batchNoSnapshot,
+          })),
+          soldToCustomersPagination: {
+            page,
+            limit: requestedPage.limit,
+            total: totalAllocations,
+            totalPages,
+          },
+          salesTraceSource: 'invoice_line_batch_allocations',
         },
       },
     });

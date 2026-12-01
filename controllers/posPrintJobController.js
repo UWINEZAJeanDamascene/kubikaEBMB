@@ -662,7 +662,7 @@ exports.configurePrinter = async (req, res, next) => {
     const selectedCodePage = Number(codePage ?? 16);
     const copyCount = Number(copies ?? 1);
     const trayName = tray == null ? null : String(tray).trim() || null;
-    if (!['receipt', 'report', 'a4', 'kitchen', 'bar'].includes(printerRole)
+    if (!['receipt', 'report', 'a4', 'kitchen', 'bar', 'grill'].includes(printerRole)
       || !['thermal', 'a4'].includes(size)
       || (printerRole === 'a4' && size !== 'a4')
       || (size === 'thermal' && ![58, 80].includes(width))
@@ -880,18 +880,6 @@ exports.acknowledge = async (req, res, next) => {
       await prisma.restaurantKitchenTicket.updateMany({
         where: { companyId: agent.companyId, printJobId: job.id },
         data: {
-          lastError: terminal
-            ? `Printer fallback failed: ${errorMessage}`
-            : `Printer fallback retry queued: ${errorMessage}`,
-          retryCount: { increment: 1 },
-          updatedAt: now,
-        },
-      });
-    }
-    if (job.jobType === 'restaurant-ticket') {
-      await prisma.restaurantKitchenTicket.updateMany({
-        where: { companyId: agent.companyId, printJobId: job.id },
-        data: {
           lastError: outcome === 'confirmed' ? null : 'Printer ticket was transmitted. Waiting for confirmation.',
           updatedAt: now,
         },
@@ -905,6 +893,101 @@ exports.acknowledge = async (req, res, next) => {
     return res.json({ success: true, data: { id: updated.id, status: updated.status } });
   } catch (error) { next(error); }
 };
+
+async function queueRestaurantTicketFailover(job, failedPrinterId, errorMessage) {
+  if (job.jobType !== 'restaurant-ticket') return null;
+  const ticket = await prisma.restaurantKitchenTicket.findFirst({
+    where: { companyId: job.companyId, printJobId: job.id },
+  });
+  if (!ticket || !['kitchen', 'bar', 'grill'].includes(ticket.station)) return null;
+  const sourceDocumentId = job.sourceDocumentId || ticket.id;
+  const previousAttempts = await prisma.posPrintJob.findMany({
+    where: {
+      companyId: job.companyId,
+      registerId: job.registerId,
+      sourceDocumentId,
+      jobType: 'restaurant-ticket',
+    },
+    select: { printerId: true },
+  });
+  const attemptedPrinterIds = [...new Set(previousAttempts.map((attempt) => attempt.printerId).filter(Boolean))];
+  const printers = await prisma.posPrintPrinter.findMany({
+    where: {
+      companyId: job.companyId,
+      role: ticket.station,
+      status: 'ready',
+      id: { notIn: [...new Set([...attemptedPrinterIds, failedPrinterId].filter(Boolean))] },
+      agent: { status: 'active', revokedAt: null, registerId: job.registerId },
+    },
+    orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
+    select: { id: true, agentId: true, name: true },
+  });
+  for (const printer of printers) {
+    const idempotencyKey = `restaurant-failover:${hash(`${job.id}:${printer.id}`)}`;
+    const existing = await prisma.posPrintJob.findFirst({
+      where: { companyId: job.companyId, idempotencyKey },
+    });
+    if (existing) {
+      await prisma.restaurantKitchenTicket.updateMany({
+        where: { companyId: job.companyId, id: ticket.id },
+        data: {
+          printJobId: existing.id,
+          fallbackAgentId: existing.agentId,
+          fallbackPrinterId: existing.printerId,
+          fallbackAttempted: true,
+          lastError: `Printer failed: ${errorMessage}. Retrying on ${printer.name}.`,
+          retryCount: { increment: 1 },
+          updatedAt: new Date(),
+        },
+      });
+      return existing;
+    }
+    const now = new Date();
+    const payloadJson = job.payloadJson && typeof job.payloadJson === 'object' ? job.payloadJson : {};
+    const payloadHash = hash(JSON.stringify(payloadJson));
+    const failoverJob = await prisma.posPrintJob.create({
+      data: {
+        id: generateObjectId(),
+        companyId: job.companyId,
+        registerId: job.registerId,
+        agentId: printer.agentId,
+        printerId: printer.id,
+        jobType: 'restaurant-ticket',
+        status: 'queued',
+        idempotencyKey,
+        sourceDocumentId,
+        payloadJson,
+        payloadHash,
+        maxAttempts: 12,
+        expiresAt: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    await prisma.restaurantKitchenTicket.updateMany({
+      where: { companyId: job.companyId, id: ticket.id, printJobId: job.id },
+      data: {
+        printJobId: failoverJob.id,
+        fallbackAgentId: printer.agentId,
+        fallbackPrinterId: printer.id,
+        fallbackAttempted: true,
+        lastError: `Printer failed: ${errorMessage}. Retrying on ${printer.name}.`,
+        retryCount: { increment: 1 },
+        updatedAt: now,
+      },
+    });
+    return failoverJob;
+  }
+  await prisma.restaurantKitchenTicket.updateMany({
+    where: { companyId: job.companyId, id: ticket.id, printJobId: job.id },
+    data: {
+      lastError: `Printer fallback failed: ${errorMessage}. No other ready ${ticket.station} printer is configured for this register.`,
+      retryCount: { increment: 1 },
+      updatedAt: new Date(),
+    },
+  });
+  return null;
+}
 
 exports.fail = async (req, res, next) => {
   try {
@@ -931,11 +1014,28 @@ exports.fail = async (req, res, next) => {
         leasedUntil: null,
       },
     });
+    let failoverJob = null;
+    if (job.jobType === 'restaurant-ticket') {
+      if (terminal) {
+        failoverJob = await queueRestaurantTicketFailover(job, job.printerId, errorMessage);
+      } else {
+        await prisma.restaurantKitchenTicket.updateMany({
+          where: { companyId: agent.companyId, printJobId: job.id },
+          data: {
+            lastError: `Printer retry queued: ${errorMessage}`,
+            retryCount: { increment: 1 },
+            updatedAt: now,
+          },
+        });
+      }
+    }
     await writePosAuditLog({
       companyId: agent.companyId, registerId: agent.registerId,
-      event: 'PRINT_JOB_FAILED', metadata: { jobId: job.id, agentId: agent.id, terminal, error: errorMessage }, ip: requestIp(req),
+      event: 'PRINT_JOB_FAILED',
+      metadata: { jobId: job.id, agentId: agent.id, terminal, failoverJobId: failoverJob?.id || null, error: errorMessage },
+      ip: requestIp(req),
     });
-    return res.json({ success: true, data: { id: updated.id, status: updated.status } });
+    return res.json({ success: true, data: { id: updated.id, status: updated.status, failoverJobId: failoverJob?.id || null } });
   } catch (error) { next(error); }
 };
 

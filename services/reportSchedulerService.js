@@ -5,6 +5,7 @@ const {
   getCurrentPeriodInfo,
   getPeriodDates
 } = require('./reportGeneratorService');
+const { generateDailyPharmacySnapshot } = require('./pharmacyReportsService');
 
 // Schedule patterns
 const SCHEDULES = {
@@ -125,6 +126,17 @@ const cleanOldSnapshots = async (companyId) => {
   }
 };
 
+const generateDailyPharmacySnapshots = async (now = new Date()) => {
+  const companies = await getAllCompanies();
+  for (const company of companies) {
+    try {
+      await generateDailyPharmacySnapshot(company._id, now);
+    } catch (error) {
+      console.error(`Error generating Pharmacy daily report for company ${company._id}:`, error);
+    }
+  }
+};
+
 // Run all scheduled tasks
 const runScheduledTasks = async () => {
   console.log('Running scheduled report generation tasks...');
@@ -163,6 +175,7 @@ const generateSnapshotForPeriod = async (companyId, periodType) => {
 // ── Timer management (prevent leaks on hot reload / restart) ──
 let schedulerTimers = [];
 let schedulerStarted = false;
+let lastPharmacySnapshotDate = null;
 
 function registerSchedulerTimer(timer) {
   schedulerTimers.push(timer);
@@ -206,6 +219,18 @@ const initializeScheduler = (app) => {
     const dayOfWeek = now.getDay();
     const date = now.getDate();
     const month = now.getMonth();
+    const utcDate = now.toISOString().slice(0, 10);
+
+    if (now.getUTCHours() === 23 && now.getUTCMinutes() === 59 && lastPharmacySnapshotDate !== utcDate) {
+      lastPharmacySnapshotDate = utcDate;
+      console.log('Running daily Pharmacy report snapshots...');
+      try {
+        await generateDailyPharmacySnapshots(now);
+      } catch (error) {
+        lastPharmacySnapshotDate = null;
+        console.error('Error running daily Pharmacy report snapshots:', error);
+      }
+    }
 
     // Weekly - Sunday
     if (dayOfWeek === 0 && now.getHours() === 23 && now.getMinutes() === 59) {
@@ -269,6 +294,7 @@ const initializeScheduler = (app) => {
 function stopScheduler() {
   clearSchedulerTimers();
   schedulerStarted = false;
+  lastPharmacySnapshotDate = null;
 }
 
 // Get available periods for a company
@@ -290,6 +316,7 @@ module.exports = {
   generateQuarterlySnapshot,
   generateSemiAnnualSnapshot,
   generateAnnualSnapshot,
+  generateDailyPharmacySnapshots,
   cleanOldSnapshots,
   generateSnapshotForPeriod,
   getAvailablePeriods,

@@ -15,6 +15,7 @@ const FiscalService = require('../services/fiscalService');
 const OpeningStockService = require('../services/openingStockService');
 const inventoryService = require('../services/inventoryService');
 const { parseBoundedPage } = require('../utils/querySafety');
+const { isExpiredOn, isValidExpiryDate } = require('../services/pharmacyBatchSafetyService');
 
 const LIKE_ESCAPE = /[\\%_]/g;
 function escapeLike(value) {
@@ -301,6 +302,28 @@ exports.receiveStock = async (req, res, next) => {
 
       const serialTracked = product.trackingType === 'serial' || product.trackSerialNumbers;
       const batchTracked = product.trackingType === 'batch' || product.trackBatch;
+      if (product.customFields?.pharmacy) {
+        if (!batchTracked) {
+          throw Object.assign(new Error('Pharmacy medicines must use batch tracking before stock can be received.'), {
+            status: 409, code: 'PHARMACY_BATCH_TRACKING_REQUIRED',
+          });
+        }
+        if (!String(batchNumber || '').trim()) {
+          throw Object.assign(new Error('A batch number is required for Pharmacy stock receipts.'), {
+            status: 422, code: 'PHARMACY_BATCH_NUMBER_REQUIRED',
+          });
+        }
+        if (!isValidExpiryDate(expiryDate)) {
+          throw Object.assign(new Error('A valid expiry date is required for Pharmacy stock receipts.'), {
+            status: 422, code: 'PHARMACY_BATCH_EXPIRY_REQUIRED',
+          });
+        }
+        if (isExpiredOn(expiryDate)) {
+          throw Object.assign(new Error('Expired Pharmacy stock cannot be received as saleable inventory.'), {
+            status: 422, code: 'PHARMACY_BATCH_ALREADY_EXPIRED',
+          });
+        }
+      }
       if (batchTracked && !String(batchNumber || '').trim()) {
         throw Object.assign(new Error('A batch number is required for this batch-tracked product'), { status: 400 });
       }
@@ -502,7 +525,8 @@ exports.adjustStock = async (req, res, next) => {
       reason,
       type,
       referenceNumber,
-      notes
+      notes,
+      batchId,
     } = req.body;
     const qty = Number(quantity);
     if (!Number.isFinite(qty) || qty <= 0) {
@@ -536,6 +560,14 @@ exports.adjustStock = async (req, res, next) => {
       const pq = Product.findOne({ _id: productId, company: companyId });
       const product = useSession ? await pq.session(trx) : await pq;
       if (!product) throw Object.assign(new Error('Product not found'), { status: 404 });
+      const pharmacyMedicine = Boolean(product.customFields?.pharmacy);
+      const pharmacyBatchTrackingEnabled = product.trackingType === 'batch' || product.trackBatch;
+      if (pharmacyMedicine && !pharmacyBatchTrackingEnabled) {
+        throw Object.assign(new Error('Pharmacy medicines must use batch tracking before stock can be adjusted.'), {
+          status: 409,
+          code: 'PHARMACY_BATCH_TRACKING_REQUIRED',
+        });
+      }
 
       let warehouse = null;
       if (req.body.warehouse) {
@@ -550,6 +582,39 @@ exports.adjustStock = async (req, res, next) => {
           warehouse = useSession ? await activeQuery.session(trx) : await activeQuery;
         }
       if (!warehouse) throw Object.assign(new Error('An active warehouse is required to adjust stock'), { status: 400 });
+      }
+
+      let dispositionBatch = null;
+      if (batchId) {
+        const batchQuery = StockBatch.findOne({
+          _id: String(batchId),
+          company: companyId,
+          product: productId,
+          warehouse: warehouse._id,
+        });
+        dispositionBatch = useSession ? await batchQuery.session(trx) : await batchQuery;
+      }
+      const batchIssue = require('../services/stockBatchDispositionService').stockBatchDispositionIssue({
+        trackingType: product.trackingType === 'batch' || product.trackBatch || pharmacyMedicine ? 'batch' : product.trackingType,
+        type,
+        batchId,
+        batch: dispositionBatch,
+        quantity: qty,
+        reason: normalizedReason,
+        requiresExpiry: pharmacyMedicine,
+      });
+      if (batchIssue) {
+        const messages = {
+          STOCK_BATCH_REQUIRED: 'Select the exact batch before adjusting batch-tracked stock in or out.',
+          STOCK_BATCH_NOT_FOUND: 'The selected batch is not available in this product and warehouse.',
+          STOCK_BATCH_QUANTITY_EXCEEDED: 'The adjustment quantity exceeds the selected batch’s unreserved quantity.',
+          STOCK_BATCH_NOT_EXPIRED: 'Only batches whose expiry date has passed can be disposed as expired.',
+          STOCK_BATCH_UNSAFE_RESTORE: 'Recalled, quarantined, or expired batches cannot be returned to available stock.',
+        };
+        throw Object.assign(new Error(messages[batchIssue]), {
+          status: batchIssue === 'STOCK_BATCH_QUANTITY_EXCEEDED' ? 409 : 422,
+          code: batchIssue,
+        });
       }
 
       let originalMovement = null;
@@ -606,7 +671,83 @@ exports.adjustStock = async (req, res, next) => {
       }
 
       // Create stock movement
-      const unitCost = Number(product.averageCost || 0);
+      const unitCost = Number(dispositionBatch?.unitCost ?? product.averageCost ?? 0);
+      if (dispositionBatch) {
+        const batchFilter = {
+          _id: String(batchId),
+          company: companyId,
+          product: productId,
+          warehouse: warehouse._id,
+        };
+        if (type === 'out') {
+          batchFilter.qtyOnHand = { gte: qty };
+          batchFilter.reservedQuantity = Number(dispositionBatch.reservedQuantity || 0);
+        } else {
+          batchFilter.recallStatus = 'active';
+          batchFilter.isQuarantined = false;
+          batchFilter.expiryDate = { $gt: new Date() };
+        }
+        const batchUpdate = await StockBatch.updateMany(batchFilter, {
+          $inc: { qtyOnHand: type === 'in' ? qty : -qty },
+        });
+        if (batchUpdate.matchedCount !== 1) {
+          throw Object.assign(new Error('The selected batch changed while the adjustment was being saved. Refresh and retry.'), {
+            status: 409,
+            code: 'STOCK_BATCH_CHANGED',
+          });
+        }
+
+        const inventoryBatchQuery = InventoryBatch.findOne({
+          company: companyId,
+          product: productId,
+          warehouse: warehouse._id,
+          batchNumber: dispositionBatch.batchNo,
+          lotNumber: dispositionBatch.lotNumber || null,
+          status: { $in: ['active', 'partially_used'] },
+        });
+        let inventoryBatch = useSession ? await inventoryBatchQuery.session(trx) : await inventoryBatchQuery;
+        if (type === 'out' && (!inventoryBatch || Number(inventoryBatch.availableQuantity || 0) < qty)) {
+          throw Object.assign(new Error('The selected stock batch does not have a matching available inventory lot. Reconcile batch quantities before adjusting stock.'), {
+            status: 409,
+            code: 'STOCK_BATCH_INVENTORY_MISMATCH',
+          });
+        }
+        if (inventoryBatch) {
+          const currentQuantity = Number(inventoryBatch.quantity || 0);
+          const currentAvailable = Number(inventoryBatch.availableQuantity || 0);
+          if (type === 'out' && (currentQuantity < qty || currentAvailable < qty)) {
+            throw Object.assign(new Error('The selected inventory lot changed while the adjustment was being saved. Refresh and retry.'), {
+              status: 409,
+              code: 'STOCK_BATCH_INVENTORY_MISMATCH',
+            });
+          }
+          const nextQuantity = currentQuantity + (type === 'in' ? qty : -qty);
+          const nextAvailable = currentAvailable + (type === 'in' ? qty : -qty);
+          inventoryBatch.quantity = nextQuantity;
+          inventoryBatch.availableQuantity = nextAvailable;
+          inventoryBatch.totalCost = Math.max(0, Number(inventoryBatch.totalCost || 0) + (type === 'in' ? 1 : -1) * qty * unitCost);
+          inventoryBatch.status = nextQuantity <= 0 ? 'exhausted' : nextAvailable < nextQuantity ? 'partially_used' : 'active';
+          await inventoryBatch.save(opts);
+        } else {
+          const [createdInventoryBatch] = await InventoryBatch.create([{
+            company: companyId,
+            product: productId,
+            warehouse: warehouse._id,
+            batchNumber: dispositionBatch.batchNo,
+            lotNumber: dispositionBatch.lotNumber || null,
+            expiryDate: dispositionBatch.expiryDate,
+            quantity: qty,
+            availableQuantity: qty,
+            reservedQuantity: 0,
+            unitCost,
+            totalCost: qty * unitCost,
+            status: 'active',
+            receivedDate: new Date(),
+            createdBy: req.user.id,
+          }], opts);
+          inventoryBatch = createdInventoryBatch;
+        }
+      }
       const movement = await StockMovement.create({
         company: companyId,
         product: productId,
@@ -618,6 +759,9 @@ exports.adjustStock = async (req, res, next) => {
         unitCost,
         totalCost: unitCost * qty,
         warehouse: warehouse._id,
+        batchNumber: dispositionBatch?.batchNo,
+        lotNumber: dispositionBatch?.lotNumber,
+        expiryDate: dispositionBatch?.expiryDate,
         referenceType: 'adjustment',
         referenceNumber: String(referenceNumber).trim(),
         reversalOfMovement: originalMovement?._id,
@@ -703,7 +847,11 @@ exports.createOpeningStock = async (req, res, next) => {
       movementDate,
       notes,
       branchId,
-      bhfId
+      bhfId,
+      batchNumber,
+      lotNumber,
+      manufactureDate,
+      expiryDate,
     } = req.body;
 
     const movement = await OpeningStockService.createOpeningStock({
@@ -715,7 +863,12 @@ exports.createOpeningStock = async (req, res, next) => {
       unitCost,
       movementDate,
       notes,
-      branchId: branchId || bhfId || null
+      branchId: branchId || bhfId || null,
+      batchNumber,
+      lotNumber,
+      manufactureDate,
+      expiryDate,
+      requireTrackingIdentifiers: true,
     });
 
     res.status(201).json({
@@ -821,9 +974,23 @@ exports.reverseStockMovement = async (req, res, next) => {
     }
     const delta = Number(movement.newStock) - Number(movement.previousStock);
     if (!delta) return res.status(400).json({ success: false, message: 'This movement has no stock change to reverse' });
+    const reverseBatch = movement.batchNumber ? await StockBatch.findOne({
+      company: companyId,
+      product: movement.product,
+      warehouse: movement.warehouse,
+      batchNo: movement.batchNumber,
+    }) : null;
+    if (movement.batchNumber && !reverseBatch) {
+      return res.status(409).json({
+        success: false,
+        code: 'STOCK_BATCH_NOT_FOUND',
+        message: 'The original batch no longer exists, so this movement cannot be reversed safely.',
+      });
+    }
     req.body = {
       product: movement.product,
       warehouse: movement.warehouse,
+      ...(reverseBatch ? { batchId: reverseBatch._id } : {}),
       quantity: Math.abs(delta),
       type: delta > 0 ? 'out' : 'in',
       reason: movement.reason === 'transfer_in' ? 'transfer_out'

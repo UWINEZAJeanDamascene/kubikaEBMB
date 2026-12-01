@@ -7,6 +7,9 @@ const { stringify } = require('csv-stringify/sync');
 const { getEntityDefinition, listEntityDefinitions, EBM_PRODUCT_FIELD_KEYS } = require('./importDefinitions');
 const { mapColumns } = require('./importMappingEngine');
 const { RRA_CODE_CLASS_IDS } = require('../constants/ebmCodeClasses');
+const { isEbmCompatiblePrice } = require('../utils/pharmacySellingUnitPricing');
+const { normalizeMedicine, validateMedicine } = require('./pharmacyMedicineCatalogService');
+const { isExpiredOn, isValidExpiryDate } = require('./pharmacyBatchSafetyService');
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
 const MAX_ROWS = 10000;
@@ -56,10 +59,18 @@ async function getProductImportEntitlement(companyId) {
     throw error;
   }
   const moduleEntitlementService = require('./moduleEntitlementService');
-  const entitlement = await moduleEntitlementService.getEntitlement(companyId, 'fiscal.ebm', { useCache: false });
+  const { prisma } = require('../lib/prisma');
+  const [entitlement, pharmacyRegister] = await Promise.all([
+    moduleEntitlementService.getEntitlement(companyId, 'fiscal.ebm', { useCache: false }),
+    prisma.posRegister.findFirst({
+      where: { companyId: String(companyId), isActive: true, systemTillType: 'pharmacy' },
+      select: { id: true },
+    }),
+  ]);
   return {
     ebmEnabled: entitlement.status === 'on',
     entitlementVersion: Number(entitlement.version),
+    pharmacyConfigured: Boolean(pharmacyRegister),
   };
 }
 
@@ -77,9 +88,10 @@ function assertExpectedEntitlementVersion(expectedVersion, entitlement) {
 async function getImportEntityTypes(companyId) {
   const entitlement = await getProductImportEntitlement(companyId);
   return {
-    data: listEntityDefinitions({ ebmEnabled: entitlement.ebmEnabled }),
+    data: listEntityDefinitions(entitlement),
     fiscalEbmEnabled: entitlement.ebmEnabled,
     fiscalEntitlementVersion: entitlement.entitlementVersion,
+    pharmacyConfigured: entitlement.pharmacyConfigured,
   };
 }
 
@@ -176,6 +188,7 @@ async function parseHeaders(file, entityType, companyId) {
     ...(entitlement ? {
       fiscalEbmEnabled: entitlement.ebmEnabled,
       fiscalEntitlementVersion: entitlement.entitlementVersion,
+      pharmacyConfigured: entitlement.pharmacyConfigured,
     } : {}),
   };
 }
@@ -199,6 +212,132 @@ function valueFor(row, mapping, fieldKey) {
 
 function isBlank(value) {
   return value === undefined || value === null || String(value).trim() === '';
+}
+
+function parsePharmacySellingConfig(clean, rowNumber) {
+  const errors = [];
+  const salesUnits = [];
+  const salesUnitTiers = [];
+  const customerGroupPrices = [];
+  const unitQuantities = new Map([['base', 1]]);
+  const unitCodes = new Set(['base']);
+  const tierKeys = new Set();
+  const groupPriceKeys = new Set();
+  const records = (value) => String(value || '').split(/[;\r\n]+/).map((entry) => entry.trim()).filter(Boolean);
+
+  for (const entry of records(clean.pharmacySalesUnits)) {
+    const [rawCode, rawLabel, rawQuantity, rawPrice, ...extra] = entry.split('|').map((part) => part.trim());
+    const code = String(rawCode || '').toLowerCase();
+    const baseQuantity = Number(rawQuantity);
+    const priceRwf = Number(rawPrice);
+    const invalid = extra.length > 0
+      || !/^[a-z0-9_-]{1,24}$/.test(code)
+      || code === 'base'
+      || unitCodes.has(code)
+      || !rawLabel
+      || rawLabel.length > 40
+      || !rawQuantity
+      || !rawPrice
+      || !Number.isInteger(baseQuantity)
+      || baseQuantity <= 1
+      || baseQuantity > 100000
+      || !Number.isSafeInteger(priceRwf)
+      || priceRwf < 0
+      || !isEbmCompatiblePrice(priceRwf, baseQuantity);
+    if (invalid) {
+      errors.push(buildValidationError(rowNumber, 'pharmacySalesUnits', `Invalid medicine selling unit entry "${entry}". Use a unique code, label, base quantity greater than 1, and an exact whole-RWF price.`, entry));
+      continue;
+    }
+    unitCodes.add(code);
+    unitQuantities.set(code, baseQuantity);
+    salesUnits.push({ code, label: rawLabel, baseQuantity, priceRwf });
+  }
+
+  for (const entry of records(clean.pharmacySalesUnitTiers)) {
+    const [rawCode, rawMinimum, rawPrice, rawGroupTag, ...extra] = entry.split('|').map((part) => part.trim());
+    const salesUnitCode = String(rawCode || '').toLowerCase();
+    const minQuantity = Number(rawMinimum);
+    const priceRwf = Number(rawPrice);
+    const customerGroupTag = String(rawGroupTag || '').trim().toLowerCase();
+    const baseQuantity = unitQuantities.get(salesUnitCode);
+    const tierKey = `${salesUnitCode}:${minQuantity}:${customerGroupTag}`;
+    const invalid = extra.length > 0
+      || !baseQuantity
+      || !rawMinimum
+      || !rawPrice
+      || !Number.isInteger(minQuantity)
+      || minQuantity < 1
+      || !Number.isSafeInteger(priceRwf)
+      || priceRwf < 0
+      || !isEbmCompatiblePrice(priceRwf, baseQuantity)
+      || customerGroupTag.length > 80
+      || tierKeys.has(tierKey);
+    if (invalid) {
+      errors.push(buildValidationError(rowNumber, 'pharmacySalesUnitTiers', `Invalid medicine quantity price tier "${entry}". Use a known unit code, positive minimum quantity, unique entry, and exact whole-RWF price.`, entry));
+      continue;
+    }
+    tierKeys.add(tierKey);
+    salesUnitTiers.push({ salesUnitCode, minQuantity, priceRwf, customerGroupTag });
+  }
+
+  for (const entry of records(clean.pharmacyCustomerGroupPrices)) {
+    const [rawCode, rawGroupTag, rawPrice, ...extra] = entry.split('|').map((part) => part.trim());
+    const salesUnitCode = String(rawCode || '').toLowerCase();
+    const customerGroupTag = String(rawGroupTag || '').trim().toLowerCase();
+    const priceRwf = Number(rawPrice);
+    const baseQuantity = unitQuantities.get(salesUnitCode);
+    const groupPriceKey = `${salesUnitCode}:${customerGroupTag}`;
+    const invalid = extra.length > 0
+      || !baseQuantity
+      || !customerGroupTag
+      || !rawPrice
+      || customerGroupTag.length > 80
+      || !Number.isSafeInteger(priceRwf)
+      || priceRwf < 0
+      || !isEbmCompatiblePrice(priceRwf, baseQuantity)
+      || groupPriceKeys.has(groupPriceKey);
+    if (invalid) {
+      errors.push(buildValidationError(rowNumber, 'pharmacyCustomerGroupPrices', `Invalid medicine customer-group price "${entry}". Use a known unit code, group tag, unique entry, and exact whole-RWF price.`, entry));
+      continue;
+    }
+    groupPriceKeys.add(groupPriceKey);
+    customerGroupPrices.push({ salesUnitCode, customerGroupTag, priceRwf });
+  }
+
+  return { config: { salesUnits, salesUnitTiers, customerGroupPrices }, errors };
+}
+
+function parsePharmacyActiveIngredients(value, rowNumber) {
+  if (isBlank(value)) return { ingredients: [], errors: [] };
+  const errors = [];
+  let ingredients = [];
+  const raw = String(value).trim();
+  if (raw.startsWith('[')) {
+    try {
+      ingredients = JSON.parse(raw);
+    } catch {
+      errors.push(buildValidationError(rowNumber, 'pharmacyActiveIngredients', 'Active Ingredients JSON is invalid. Use an array of name and strength objects.', value));
+    }
+    if (Array.isArray(ingredients) === false && !errors.length) {
+      errors.push(buildValidationError(rowNumber, 'pharmacyActiveIngredients', 'Active Ingredients JSON must be an array.', value));
+      ingredients = [];
+    }
+  } else {
+    ingredients = raw.split(/[;\r\n]+/).map((entry) => {
+      const [name, strength, ...extra] = entry.split('|').map((part) => part.trim());
+      if (!name || !strength || extra.length) {
+        errors.push(buildValidationError(rowNumber, 'pharmacyActiveIngredients', `Invalid active ingredient entry "${entry}". Use ingredient|strength.`, entry));
+        return null;
+      }
+      return { name, strength };
+    }).filter(Boolean);
+  }
+  const pharmacy = normalizeMedicine({ activeIngredients: ingredients });
+  const validation = validateMedicine(pharmacy, { activeIngredients: ingredients });
+  if (validation.activeIngredients && !errors.length) {
+    errors.push(buildValidationError(rowNumber, 'pharmacyActiveIngredients', validation.activeIngredients, value));
+  }
+  return { ingredients: pharmacy.activeIngredients, errors };
 }
 
 function hasOffModeEbmValues(row) {
@@ -812,7 +951,43 @@ function validateCleanRow(entityType, clean, rowNumber, definition = getEntityDe
       && !/^\d{4}-\d{2}-\d{2}$/.test(String(clean.pharmacyFdaRegistrationExpiry).trim())) {
       errors.push(buildValidationError(rowNumber, 'pharmacyFdaRegistrationExpiry', 'Rwanda FDA Registration Expiry must use YYYY-MM-DD.', clean.pharmacyFdaRegistrationExpiry));
     }
-    const trackingType = String(clean.trackingType || 'none').trim().toLowerCase();
+    const pharmacyFieldsEnabled = definition?.fields?.some((field) => field.key === 'pharmacySalesUnits') === true;
+    const pharmacyValues = Object.entries(clean).filter(([key]) => key.startsWith('pharmacy'));
+    const hasPharmacyValues = pharmacyValues.some(([, value]) => !isBlank(value));
+    if (pharmacyFieldsEnabled) {
+      if (hasPharmacyValues && (!Number.isSafeInteger(price) || price < 0)) {
+        errors.push(buildValidationError(rowNumber, 'sellingPrice', 'Medicine selling prices must be whole RWF amounts.', clean.sellingPrice));
+      }
+      const parsedConfig = parsePharmacySellingConfig(clean, rowNumber);
+      clean.pharmacySellingConfig = parsedConfig.config;
+      errors.push(...parsedConfig.errors);
+      const parsedIngredients = parsePharmacyActiveIngredients(clean.pharmacyActiveIngredients, rowNumber);
+      clean.pharmacyActiveIngredientsParsed = parsedIngredients.ingredients;
+      errors.push(...parsedIngredients.errors);
+      const medicineMetadata = normalizeMedicine({
+        manufacturerName: clean.pharmacyManufacturerName,
+        activeIngredients: parsedIngredients.ingredients,
+        atcCode: clean.pharmacyAtcCode,
+        atcName: clean.pharmacyAtcName,
+      });
+      const catalogErrors = validateMedicine(medicineMetadata, {
+        manufacturerName: clean.pharmacyManufacturerName,
+        activeIngredients: parsedIngredients.ingredients,
+        atcCode: clean.pharmacyAtcCode,
+        atcName: clean.pharmacyAtcName,
+      });
+      if (catalogErrors.manufacturerName) errors.push(buildValidationError(rowNumber, 'pharmacyManufacturerName', catalogErrors.manufacturerName, clean.pharmacyManufacturerName));
+      if (catalogErrors.atcCode) errors.push(buildValidationError(rowNumber, 'pharmacyAtcCode', catalogErrors.atcCode, clean.pharmacyAtcCode));
+      if (catalogErrors.atcName) errors.push(buildValidationError(rowNumber, 'pharmacyAtcName', catalogErrors.atcName, clean.pharmacyAtcName));
+    }
+    let trackingType = String(clean.trackingType || 'none').trim().toLowerCase();
+    if (pharmacyFieldsEnabled && hasPharmacyValues) {
+      if (clean.isStockable === false) {
+        errors.push(buildValidationError(rowNumber, 'isStockable', 'Pharmacy medicines must be stock-tracked so each sale can use an identified batch.', clean.isStockable));
+      }
+      trackingType = 'batch';
+      clean.trackingType = 'batch';
+    }
     const serialNumbers = parseImportedSerialNumbers(clean.serialNumbers);
     const manufactureDate = parseDateValue(clean.manufactureDate);
     const expiryDate = parseDateValue(clean.expiryDate);
@@ -821,6 +996,13 @@ function validateCleanRow(entityType, clean, rowNumber, definition = getEntityDe
     }
     if (openingQuantity > 0 && trackingType === 'batch' && isBlank(clean.batchNumber)) {
       errors.push(buildValidationError(rowNumber, 'batchNumber', 'Batch Number is required for opening stock on a batch-tracked product.', clean.batchNumber));
+    }
+    if (openingQuantity > 0 && pharmacyFieldsEnabled && hasPharmacyValues) {
+      if (!isValidExpiryDate(clean.expiryDate)) {
+        errors.push(buildValidationError(rowNumber, 'expiryDate', 'A valid expiry date is required for Pharmacy opening stock.', clean.expiryDate));
+      } else if (isExpiredOn(expiryDate)) {
+        errors.push(buildValidationError(rowNumber, 'expiryDate', 'Expired Pharmacy stock cannot be added as saleable opening stock.', clean.expiryDate));
+      }
     }
     if (openingQuantity <= 0 && (!isBlank(clean.batchNumber) || !isBlank(clean.lotNumber) || !isBlank(clean.manufactureDate) || !isBlank(clean.expiryDate))) {
       errors.push(buildValidationError(rowNumber, 'openingStockQuantity', 'Batch and lot identifiers require a positive Opening Stock Quantity.', clean.openingStockQuantity));
@@ -991,10 +1173,19 @@ async function validateImport({
   file,
   companyId,
   expectedFiscalEntitlementVersion,
+  expectedPharmacyConfigured,
   rowNumbers,
 }) {
   const entitlement = entityType === 'products' ? await getProductImportEntitlement(companyId) : null;
   if (entitlement) assertExpectedEntitlementVersion(expectedFiscalEntitlementVersion, entitlement);
+  if (entitlement
+    && expectedPharmacyConfigured !== undefined
+    && expectedPharmacyConfigured !== entitlement.pharmacyConfigured) {
+    const error = new Error('Pharmacy register setup changed during this import. Refresh the product import fields, then validate the file again.');
+    error.code = 'IMPORT_PHARMACY_CONFIG_CHANGED';
+    error.statusCode = 409;
+    throw error;
+  }
   const definition = getEntityDefinition(entityType, entitlement || undefined);
   if (!definition) {
     const error = new Error('Invalid import entity type.');
@@ -1164,6 +1355,7 @@ async function validateImport({
     ...(entitlement ? {
       fiscalEbmEnabled: entitlement.ebmEnabled,
       fiscalEntitlementVersion: entitlement.entitlementVersion,
+      pharmacyConfigured: entitlement.pharmacyConfigured,
     } : {}),
     totalRows: results.length,
     validRows,
@@ -1674,12 +1866,24 @@ function productPayload(companyId, userId, data, { ebmEnabled = true } = {}) {
     } } : {}),
     createdBy: userId,
     customFields: {
-      ...(data.pharmacyGenericName || data.pharmacyBrandName || data.pharmacyStrength
-        || data.pharmacyDosageForm || data.pharmacyPrescriptionStatus
+      ...(data.pharmacyGenericName || data.pharmacyBrandName || data.pharmacyManufacturerName
+        || data.pharmacyActiveIngredientsParsed?.length || data.pharmacyAtcCode || data.pharmacyAtcName || data.pharmacyStrength
+        || data.pharmacyDosageForm || data.pharmacyRoute || data.pharmacyPackSize
+        || data.pharmacyPrescriptionStatus || data.pharmacyRestrictedStatus
+        || data.pharmacyRequiresPharmacistReview || data.pharmacyColdChain
+        || data.pharmacyStorageTemperature || data.pharmacyFdaRegistrationNumber
+        || data.pharmacyFdaRegistrationExpiry || data.pharmacyDispensingLimit
+        || data.pharmacySellingConfig?.salesUnits?.length
+        || data.pharmacySellingConfig?.salesUnitTiers?.length
+        || data.pharmacySellingConfig?.customerGroupPrices?.length
         ? {
-          pharmacy: {
+          pharmacy: normalizeMedicine({
             genericName: data.pharmacyGenericName || '',
             brandName: data.pharmacyBrandName || '',
+            manufacturerName: data.pharmacyManufacturerName || '',
+            activeIngredients: data.pharmacyActiveIngredientsParsed || [],
+            atcCode: data.pharmacyAtcCode || '',
+            atcName: data.pharmacyAtcName || '',
             strength: data.pharmacyStrength || '',
             dosageForm: String(data.pharmacyDosageForm || '').toLowerCase(),
             route: data.pharmacyRoute || '',
@@ -1692,7 +1896,10 @@ function productPayload(companyId, userId, data, { ebmEnabled = true } = {}) {
             rwandaFdaRegistrationNumber: data.pharmacyFdaRegistrationNumber || '',
             rwandaFdaRegistrationExpiry: data.pharmacyFdaRegistrationExpiry || null,
             dispensingLimit: parseNumber(data.pharmacyDispensingLimit) || 0,
-          },
+            salesUnits: data.pharmacySellingConfig?.salesUnits || [],
+            salesUnitTiers: data.pharmacySellingConfig?.salesUnitTiers || [],
+            customerGroupPrices: data.pharmacySellingConfig?.customerGroupPrices || [],
+          }),
         }
         : {}),
     },
@@ -2028,6 +2235,7 @@ async function processValidatedRows({
   duplicateAction = 'skip',
   fiscalEbmEnabled,
   fiscalEntitlementVersion,
+  pharmacyConfigured,
   onProgress,
 }) {
   const ImportLog = require('../models/ImportLog');
@@ -2037,8 +2245,10 @@ async function processValidatedRows({
   let skippedRows = 0;
   const context = { arBalances: new Map(), apBalances: new Map(), departmentCache: new Map(), budgetReferenceCache: new Map() };
   if (entityType === 'products') {
-    if (typeof fiscalEbmEnabled !== 'boolean' || !Number.isSafeInteger(Number(fiscalEntitlementVersion))) {
-      const error = new Error('Product import mode was not recorded. Validate the product file again before importing.');
+    if (typeof fiscalEbmEnabled !== 'boolean'
+      || !Number.isSafeInteger(Number(fiscalEntitlementVersion))
+      || typeof pharmacyConfigured !== 'boolean') {
+      const error = new Error('Product import configuration was not recorded. Validate the product file again before importing.');
       error.code = 'PRODUCT_IMPORT_MODE_REQUIRED';
       error.statusCode = 409;
       throw error;
@@ -2051,7 +2261,14 @@ async function processValidatedRows({
       error.statusCode = 409;
       throw error;
     }
+    if (currentEntitlement.pharmacyConfigured !== pharmacyConfigured) {
+      const error = new Error('Pharmacy register setup changed before product import started. Validate the product file again.');
+      error.code = 'IMPORT_PHARMACY_CONFIG_CHANGED';
+      error.statusCode = 409;
+      throw error;
+    }
     context.ebmEnabled = currentEntitlement.ebmEnabled;
+    context.pharmacyConfigured = currentEntitlement.pharmacyConfigured;
   }
   await ImportLog.updateOne({ _id: logId, companyId }, { $set: { status: 'processing', startedAt: new Date() } });
 
@@ -2086,6 +2303,19 @@ async function processValidatedRows({
             rowNumber: row.rowNumber,
             status: 'error',
             errors: [{ code: 'IMPORT_EBM_ENTITLEMENT_CHANGED', message }],
+            data: row.data,
+          });
+        }
+        break;
+      }
+      if (currentEntitlement.pharmacyConfigured !== pharmacyConfigured) {
+        const message = 'Pharmacy register setup changed during product import. Remaining rows were not processed; validate and retry them.';
+        for (const row of rows.slice(offset)) {
+          errorRows += 1;
+          outcomes.push({
+            rowNumber: row.rowNumber,
+            status: 'error',
+            errors: [{ code: 'IMPORT_PHARMACY_CONFIG_CHANGED', message }],
             data: row.data,
           });
         }
@@ -2289,6 +2519,8 @@ module.exports = {
     isTaxTypeCode,
     isPackagingUnitCode,
     isQuantityUnitCode,
+    parsePharmacySellingConfig,
+    parsePharmacyActiveIngredients,
     productPayload,
     validateRelatedRecords,
     ensureCategory,

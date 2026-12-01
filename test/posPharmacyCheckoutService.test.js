@@ -99,4 +99,37 @@ describe('Pharmacy checkout validation', () => {
       select: { id: true },
     });
   });
+
+  it('blocks a prescription checkout when the cashier has permission but lacks pharmacist registration', async () => {
+    const client = mockClient({
+      id: 'product-1',
+      name: 'Prescription medicine',
+      customFields: { pharmacy: {
+        prescriptionStatus: 'PRESCRIPTION',
+        genericName: 'Example ingredient',
+        strength: '10 mg',
+        dosageForm: 'tablet',
+      } },
+    });
+    client.systemSettings = { findUnique: jest.fn().mockResolvedValue({ posPharmacySettings: {} }) };
+    client.pharmacyRegisteredPharmacist = { findFirst: jest.fn().mockResolvedValue(null) };
+
+    await expect(validateAndRecordPharmacyCheckout({
+      client,
+      req: {
+        body: {
+          pharmacyPatientId: 'patient-1',
+          items: [{ productId: 'product-1', quantity: 1 }],
+        },
+        posAuthContext: { user: { id: 'pharmacist-1', role: { name: 'pharmacist', permissions: [], isSystemRole: true } } },
+      },
+      companyId: 'company-1',
+      register: { id: 'register-1', systemTillType: 'pharmacy' },
+      items: [{ productId: 'product-1', quantity: 1, pharmacyPrescriptionId: 'prescription-1', pharmacyPrescriptionLineId: 'line-1' }],
+      invoiceId: 'invoice-1',
+    })).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'PHARMACY_PHARMACIST_REGISTRATION_REQUIRED',
+    });
+  });
 });

@@ -12,9 +12,11 @@ function applicationError(statusCode, code, message) {
 
 function buildDiscountApprovalContext(payload = {}) {
   return {
+    clientId: String(payload.clientId || ''),
     items: (Array.isArray(payload.items) ? payload.items : []).map((item) => ({
       productId: String(item.productId || ''),
       quantity: Number(item.quantity),
+      salesUnitCode: String(item.salesUnitCode || '').trim().toLowerCase() || null,
       unitPrice: Number(item.unitPrice),
       catalogUnitPrice: Number(item.catalogUnitPrice),
       discountPct: Number(item.discountPct || 0),
@@ -32,6 +34,7 @@ function calculateDiscountApplication({
   productsById,
   restrictedCategoryIds = new Set(),
   priceByProduct = new Map(),
+  priceByLine = new Map(),
   discountSettings,
   roleIds = [],
   registerLabel = null,
@@ -71,7 +74,7 @@ function calculateDiscountApplication({
       throw applicationError(400, 'POS_DISCOUNT_PRODUCT_UNAVAILABLE', 'A sale item is no longer available. Refresh the cart and retry.');
     }
 
-    const catalogPrice = Number(priceByProduct.get(productId) ?? product.sellingPrice);
+    const catalogPrice = Number(priceByLine.get(index) ?? priceByProduct.get(productId) ?? product.sellingPrice);
     const unitPrice = item.unitPrice == null ? catalogPrice : Number(item.unitPrice);
     const submittedCatalogPrice = Number(item.catalogUnitPrice);
     const quantity = Number(item.quantity);

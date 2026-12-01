@@ -34,7 +34,9 @@ function handleError(error, res, next) {
 function action(statusCode, operation) {
   return async (req, res, next) => {
     try {
-      const data = await operation(req, companyIdFor(req), setupService.createActor(req));
+      const companyId = companyIdFor(req);
+      await setupService.assertRestaurantConfigured(companyId);
+      const data = await operation(req, companyId, setupService.createActor(req));
       return res.status(statusCode).json({ success: true, data });
     } catch (error) {
       return handleError(error, res, next);
@@ -54,12 +56,24 @@ exports.updateMenuCategory = action(200, (req, companyId, actor) => (
   setupService.updateMenuCategory(companyId, req.params.categoryId, req.body, actor)
 ));
 
+exports.bulkAssignCategoryClassification = action(200, (req, companyId, actor) => (
+  setupService.bulkAssignCategoryClassification(companyId, req.body, actor)
+));
+
 exports.createMenuItem = action(201, (req, companyId, actor) => (
   setupService.createMenuItem(companyId, req.body, actor)
 ));
 
 exports.updateMenuItem = action(200, (req, companyId, actor) => (
   setupService.updateMenuItem(companyId, req.params.menuItemId, req.body, actor)
+));
+
+exports.createCourse = action(201, (req, companyId, actor) => (
+  setupService.createCourse(companyId, req.body, actor)
+));
+
+exports.updateCourse = action(200, (req, companyId, actor) => (
+  setupService.updateCourse(companyId, req.params.courseId, req.body, actor)
 ));
 
 exports.updateInventorySettings = action(200, (req, companyId, actor) => (

@@ -35,7 +35,11 @@ describe('POS checkout core service', () => {
 
   test('builds the same pending checkout snapshot and verifies saved calculated lines', () => {
     const body = {
-      items: [{ productId: 'product-1', quantity: 2, unitPrice: 100, discountPct: 5, discountReason: 'Damaged', taxRate: 18, taxCode: 'B', serialNumbers: ['S1'] }],
+      items: [{
+        productId: 'product-1', quantity: 2, salesUnitCode: 'box', unitPrice: 100,
+        discountPct: 5, discountReason: 'Damaged', taxRate: 18, taxCode: 'B',
+        serialNumbers: ['S1'], batchAllocations: [{ batchId: 'aaaaaaaaaaaaaaaaaaaaaaaa', quantity: '48' }],
+      }],
       displayTotal: 224.2,
       warehouseId: 'warehouse-1', notes: 'counter sale', promotionId: 'promo-1',
       clientInfo: { name: 'Walk-in Customer', contact: { phone: '0781234567' } },
@@ -48,7 +52,11 @@ describe('POS checkout core service', () => {
       offlinePaymentFlow: 'PAYMENTS_V2',
     };
     expect(pendingCheckoutPayload(body)).toEqual({
-      items: [{ productId: 'product-1', quantity: 2, unitPrice: 100, discountPct: 5, discountReason: 'Damaged', taxRate: 18, taxCode: 'B', serialNumbers: ['S1'] }],
+      items: [{
+        productId: 'product-1', quantity: 2, salesUnitCode: 'box', unitPrice: 100,
+        discountPct: 5, discountReason: 'Damaged', taxRate: 18, taxCode: 'B',
+        serialNumbers: ['S1'], batchAllocations: [{ batchId: 'aaaaaaaaaaaaaaaaaaaaaaaa', quantity: 48 }],
+      }],
       displayTotal: 224.2,
       warehouseId: 'warehouse-1', notes: 'counter sale', promotionId: 'promo-1',
       clientInfo: { name: 'Walk-in Customer', contact: { phone: '0781234567' } },
@@ -66,6 +74,33 @@ describe('POS checkout core service', () => {
     }, {
       product: 'product-1', qty: 2, unitPrice: 100, discountPct: 5, taxRate: 18,
       lineSubtotal: 200, taxAmount: 34.2, lineTotal: 224.2, warehouse: 'warehouse-1', serialNumbers: ['S1'],
+    })).toBe(true);
+
+    const savedSnapshot = {
+      salesUnitCode: 'box',
+      salesUnitLabel: 'Box',
+      baseUnitsPerSale: 10,
+      quantityInSalesUnit: 2,
+      salesUnitPriceRwf: 100,
+      customerGroupTag: null,
+      priceTier: null,
+      lineSubtotalRwf: 200,
+      lineTotalRwf: 224.2,
+    };
+    const savedLine = {
+      productId: 'product-1', qty: 2, unitPrice: 100, discountPct: 5, taxRate: 18,
+      lineSubtotal: 200, lineTax: 34.2, lineTotal: 224.2, warehouseId: 'warehouse-1',
+      pharmacySalesUnitSnapshot: savedSnapshot,
+    };
+    const calculatedLine = {
+      product: 'product-1', qty: 2, unitPrice: 100, discountPct: 5, taxRate: 18,
+      lineSubtotal: 200, taxAmount: 34.2, lineTotal: 224.2, warehouse: 'warehouse-1',
+      pharmacySalesUnitSnapshot: { ...savedSnapshot, salesUnitCode: 'carton' },
+    };
+    expect(lineValuesMatch(savedLine, calculatedLine)).toBe(false);
+    expect(lineValuesMatch(savedLine, {
+      ...calculatedLine,
+      pharmacySalesUnitSnapshot: { ...savedSnapshot },
     })).toBe(true);
   });
 });

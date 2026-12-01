@@ -57,9 +57,11 @@ async function initializeServer() {
       'Set DATABASE_URL (e.g. postgresql://stock:stock@localhost:5432/stock_management?schema=public) in .env'
     );
   }
-  const { connectPrisma, warmPrisma, startPrismaKeepAlive } = require('./lib/prisma');
+  const { prisma, connectPrisma, warmPrisma, startPrismaKeepAlive } = require('./lib/prisma');
   await connectPrisma();
   await warmPrisma();
+  const { assertPatientIdentityProtectionReady } = require('./services/pharmacyClinicalDataProtection');
+  await assertPatientIdentityProtectionReady(prisma);
   // Required reference data is synchronized at every boot. This replaces
   // manual role and chart-of-account seed commands and is safe to repeat.
   const { initializeRequiredData } = require('./services/systemBootstrapService');

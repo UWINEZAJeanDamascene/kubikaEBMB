@@ -35,7 +35,7 @@ const {
   permissionsForUser,
   hasPosPermission,
 } = require('../middleware/posAuthMiddleware');
-const { PHARMACY_PERMISSIONS } = require('../services/posPharmacyFeatureRegistry');
+const { PHARMACY_PERMISSIONS, PHARMACY_ROLES } = require('../services/posPharmacyFeatureRegistry');
 
 const COMPANY_ID = '507f1f77bcf86cd799439011';
 const REGISTER_ID = '507f1f77bcf86cd799439012';
@@ -205,14 +205,14 @@ describe('POS session authorization middleware', () => {
     expect(pharmacyResponse.body).toBeNull();
   });
 
-  test('cashier POS access stays limited while cashier roles receive all Pharmacy permissions', async () => {
+  test('cashier Pharmacy permissions remain limited to the configured role', async () => {
     resolveUserRoles.mockResolvedValue([{ name: 'cashier' }]);
     const cashier = await permissionsForUser({ role: 'cashier' }, COMPANY_ID, {});
     expect(cashier).toEqual(expect.arrayContaining([
       'pos.till.sell', 'pos.till.cash_move', 'pos.till.close_shift', 'pos.till.discount',
       'pos.till.receive_account_payment', 'pos.voucher.redeem', 'pos.till.open_shift',
       'pos.receipt.share', 'pos.giftcard.issue', 'pos.giftcard.redeem',
-      ...PHARMACY_PERMISSIONS,
+      ...PHARMACY_ROLES.cashier,
     ]));
     expect(cashier).not.toEqual(expect.arrayContaining([
       'pos.till.refund', 'pos.till.void', 'pos.till.no_sale',
@@ -273,7 +273,7 @@ describe('POS session authorization middleware', () => {
     expect(cashier).toEqual(expect.arrayContaining([
       'pos.till.sell',
       'pos.receipt.share',
-      ...PHARMACY_PERMISSIONS,
+      ...PHARMACY_ROLES.cashier,
     ]));
   });
 
@@ -371,7 +371,7 @@ describe('POS session authorization middleware', () => {
     expect(next).toHaveBeenCalledWith();
     expect(req.posPermissions).toEqual(expect.arrayContaining([
       'pos.sell',
-      ...PHARMACY_PERMISSIONS,
+      ...PHARMACY_ROLES.cashier,
       'pos.receipt.share',
       'pos.giftcard.redeem',
       'pos.till.reprint',

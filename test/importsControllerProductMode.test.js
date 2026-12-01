@@ -33,6 +33,7 @@ describe('Smart Import product mode handoff', () => {
       rows: validatedRows,
       fiscalEbmEnabled: false,
       fiscalEntitlementVersion: 8,
+      pharmacyConfigured: false,
     });
     ImportLog.create.mockResolvedValue({ _id: 'log-1' });
     ImportQueue.enqueueImport.mockResolvedValue({ jobId: 'job-1', backend: 'memory' });
@@ -44,6 +45,7 @@ describe('Smart Import product mode handoff', () => {
         rows: [{ rowNumber: 2, source }],
         columnMapping: { sku: 'SKU', taxRate: 'Tax Rate (%)' },
         fiscalEntitlementVersion: 8,
+        pharmacyConfigured: false,
       },
     };
     const res = response();
@@ -55,12 +57,14 @@ describe('Smart Import product mode handoff', () => {
       mapping: req.body.columnMapping,
       rows: [source],
       expectedFiscalEntitlementVersion: 8,
+      expectedPharmacyConfigured: false,
       rowNumbers: [2],
     }));
     expect(ImportQueue.enqueueImport).toHaveBeenCalledWith(expect.objectContaining({
       rows: validatedRows,
       fiscalEbmEnabled: false,
       fiscalEntitlementVersion: 8,
+      pharmacyConfigured: false,
     }));
     expect(res.status).toHaveBeenCalledWith(202);
   });
@@ -80,6 +84,7 @@ describe('Smart Import product mode handoff', () => {
         rows: [{ rowNumber: 2, source: { SKU: 'RICE-01' } }],
         columnMapping: { sku: 'SKU' },
         fiscalEntitlementVersion: 7,
+        pharmacyConfigured: false,
       },
     }, res);
 
@@ -100,6 +105,7 @@ describe('Smart Import product mode handoff', () => {
       rows: [{ rowNumber: 2, valid: false, errors: rowErrors }],
       fiscalEbmEnabled: false,
       fiscalEntitlementVersion: 8,
+      pharmacyConfigured: false,
     });
     const res = response();
 
@@ -110,6 +116,7 @@ describe('Smart Import product mode handoff', () => {
         rows: [{ rowNumber: 2, source: { 'Product Name': 'Rice', SKU: 'RICE-01' } }],
         columnMapping: { name: 'Product Name', sku: 'SKU' },
         fiscalEntitlementVersion: 8,
+        pharmacyConfigured: false,
       },
     }, res);
 

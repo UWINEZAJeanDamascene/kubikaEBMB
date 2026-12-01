@@ -38,6 +38,7 @@ function pendingCheckoutPayload(body) {
     items: body.items.map((item) => ({
       productId: String(item.productId),
       quantity: item.quantity,
+      ...(item.salesUnitCode != null ? { salesUnitCode: String(item.salesUnitCode).trim().toLowerCase() } : {}),
       ...(item.unitPrice != null ? { unitPrice: item.unitPrice } : {}),
       ...(item.catalogUnitPrice != null ? { catalogUnitPrice: item.catalogUnitPrice } : {}),
       ...(item.discountPct != null ? { discountPct: item.discountPct } : {}),
@@ -47,6 +48,12 @@ function pendingCheckoutPayload(body) {
       ...(item.unit != null ? { unit: item.unit } : {}),
       ...(item.description != null ? { description: item.description } : {}),
       ...(Array.isArray(item.serialNumbers) ? { serialNumbers: item.serialNumbers } : {}),
+      ...(Array.isArray(item.batchAllocations) ? {
+        batchAllocations: item.batchAllocations.map((allocation) => ({
+          batchId: String(allocation?.batchId || '').trim(),
+          quantity: Number(allocation?.quantity),
+        })),
+      } : {}),
       ...(item.pharmacyPrescriptionId != null ? { pharmacyPrescriptionId: String(item.pharmacyPrescriptionId).slice(0, 24) } : {}),
       ...(item.pharmacyPrescriptionLineId != null ? { pharmacyPrescriptionLineId: String(item.pharmacyPrescriptionLineId).slice(0, 24) } : {}),
       ...(item.pharmacySubstitutionReason != null ? { pharmacySubstitutionReason: String(item.pharmacySubstitutionReason).slice(0, 300) } : {}),
@@ -87,6 +94,19 @@ function pendingCheckoutPayload(body) {
 
 function lineValuesMatch(saved, calculated) {
   const close = (left, right) => Math.abs(Number(left || 0) - Number(right || 0)) <= 0.005;
+  const savedSnapshot = saved.pharmacySalesUnitSnapshot;
+  const calculatedSnapshot = calculated.pharmacySalesUnitSnapshot;
+  const canonicalSnapshot = (snapshot) => {
+    if (snapshot == null) return null;
+    if (typeof snapshot !== 'object' || Array.isArray(snapshot)) return undefined;
+    return JSON.stringify(Object.entries(snapshot).sort(([left], [right]) => left.localeCompare(right)));
+  };
+  const savedCanonicalSnapshot = canonicalSnapshot(savedSnapshot);
+  const calculatedCanonicalSnapshot = canonicalSnapshot(calculatedSnapshot);
+  const snapshotsMatch = savedSnapshot == null || calculatedSnapshot == null
+    ? savedSnapshot == null && calculatedSnapshot == null
+    : savedCanonicalSnapshot !== undefined
+      && savedCanonicalSnapshot === calculatedCanonicalSnapshot;
   const savedSerials = Array.isArray(saved.serialNumbers) ? saved.serialNumbers : [];
   const calculatedSerials = Array.isArray(calculated.serialNumbers) ? calculated.serialNumbers : [];
   return String(saved.productId) === String(calculated.product)
@@ -98,7 +118,8 @@ function lineValuesMatch(saved, calculated) {
     && close(saved.lineTax, calculated.taxAmount)
     && close(saved.lineTotal, calculated.lineTotal)
     && String(saved.warehouseId || '') === String(calculated.warehouse || '')
-    && JSON.stringify(savedSerials) === JSON.stringify(calculatedSerials);
+    && JSON.stringify(savedSerials) === JSON.stringify(calculatedSerials)
+    && snapshotsMatch;
 }
 
 module.exports = {

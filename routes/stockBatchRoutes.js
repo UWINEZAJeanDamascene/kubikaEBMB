@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { protect } = require('../middleware/auth');
 const { requirePermissionOrRoles } = require('../middleware/rbacMiddleware');
+const logAction = require('../middleware/logAction');
 const stockBatchController = require('../controllers/stockBatchController');
 const { cacheInvalidationMiddleware } = require('../middleware/cacheMiddleware');
 
@@ -28,7 +29,7 @@ router.post('/', protect, requirePermissionOrRoles('stock', 'create', ['admin', 
 // @route   PUT /api/stock-batches/:id
 // @desc    Update a stock batch
 // @access  Private (admin, stock_manager)
-router.put('/:id', protect, requirePermissionOrRoles('stock', 'update', ['admin', 'stock_manager', 'warehouse_manager']), stockBatchController.updateStockBatch);
+router.put('/:id', protect, requirePermissionOrRoles('stock', 'update', ['admin', 'stock_manager', 'warehouse_manager']), logAction('stock'), cacheInvalidationMiddleware({ types: ['product', 'stock', 'pos'] }), stockBatchController.updateStockBatch);
 
 // @route   PUT /api/stock-batches/:id/quarantine
 // @desc    Quarantine/unquarantine a stock batch
@@ -37,10 +38,11 @@ router.put(
   '/:id/quarantine',
   protect,
   requirePermissionOrRoles('stock', 'update', ['admin', 'stock_manager', 'warehouse_manager']),
+  logAction('stock'),
   cacheInvalidationMiddleware({ types: ['product', 'stock', 'pos'] }),
   stockBatchController.quarantineStockBatch,
 );
-router.put('/:id/recall', protect, requirePermissionOrRoles('stock', 'update', ['admin', 'stock_manager', 'warehouse_manager']), cacheInvalidationMiddleware({ types: ['product', 'stock', 'pos'] }), stockBatchController.setBatchRecall);
+router.put('/:id/recall', protect, requirePermissionOrRoles('stock', 'update', ['admin', 'stock_manager', 'warehouse_manager']), logAction('stock'), cacheInvalidationMiddleware({ types: ['product', 'stock', 'pos'] }), stockBatchController.setBatchRecall);
 router.get('/:id/genealogy', protect, requirePermissionOrRoles('stock', 'read', ['admin', 'stock_manager', 'warehouse_manager']), stockBatchController.getStockBatchGenealogy);
 
 // @route   DELETE /api/stock-batches/:id

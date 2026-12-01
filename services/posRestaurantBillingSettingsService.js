@@ -4,6 +4,7 @@ const { prisma } = require('../lib/prisma');
 const { generateObjectId } = require('../utils/objectId');
 const { writePosAuditLog, requestIp } = require('./posAuditService');
 const accountingProfileService = require('./posAccountingProfileService');
+const moduleEntitlementService = require('./moduleEntitlementService');
 
 const DEFAULT_SETTINGS = Object.freeze({
   tipsEnabled: false,
@@ -17,9 +18,26 @@ const DEFAULT_SETTINGS = Object.freeze({
   serviceChargeTaxRateId: null,
 });
 const ALLOWED_FIELDS = new Set(Object.keys(DEFAULT_SETTINGS));
+const FISCAL_TREATMENT_BLOCK_MESSAGE = 'Cash tips and service charges are blocked for EBM-enabled tenants until their RRA receipt and tax treatment is reviewed and approved.';
 
 function settingsError(code, message, statusCode = 400) {
   return Object.assign(new Error(message), { code, statusCode });
+}
+
+function assertFiscalTreatmentApproved(settings, fiscalGateOpen = false) {
+  const hasUngatedFeature = settings?.tipsEnabled === true || settings?.serviceChargeMode !== 'off';
+  if (!fiscalGateOpen && hasUngatedFeature) {
+    throw settingsError('RESTAURANT_FISCAL_TREATMENT_UNAPPROVED', FISCAL_TREATMENT_BLOCK_MESSAGE, 409);
+  }
+}
+
+async function isFiscalGateOpen(companyId) {
+  const ebmEnabled = await moduleEntitlementService.hasModule(
+    String(companyId || ''),
+    'fiscal.ebm',
+    { useCache: false },
+  );
+  return !ebmEnabled;
 }
 
 function isRecord(value) {
@@ -146,7 +164,7 @@ function requiredChargeAccount(mode) {
 }
 
 async function loadCompanyData(companyId, client = prisma) {
-  const [row, registers, taxClasses, profile] = await Promise.all([
+  const [row, registers, taxClasses, profile, fiscalGateOpen] = await Promise.all([
     client.restaurantBillingSettings.findUnique({ where: { companyId } }),
     client.posRegister.findMany({
       where: { companyId, systemTillType: 'restaurant', isActive: true },
@@ -159,6 +177,7 @@ async function loadCompanyData(companyId, client = prisma) {
       orderBy: [{ name: 'asc' }, { code: 'asc' }],
     }),
     accountingProfileService.getProfile(companyId, client),
+    isFiscalGateOpen(companyId),
   ]);
   const settings = normalizeSettings(row ? {
     tipsEnabled: row.tipsEnabled,
@@ -177,17 +196,22 @@ async function loadCompanyData(companyId, client = prisma) {
       tillType: String(register.systemTillType || 'restaurant').toLowerCase(),
       registerId: String(register.id),
     };
-    const missing = [];
-    if (settings.tipsEnabled) {
-      for (const key of ['tipsPayable', 'posRegisterCash']) {
-        const issue = accountIssue(profile, key, scope);
-        if (issue) missing.push(issue);
-      }
-    }
+    const tipsMissingMappings = ['tipsPayable', 'posRegisterCash']
+      .map((key) => accountIssue(profile, key, scope))
+      .filter(Boolean);
+    const serviceChargeIncomeMissingMappings = ['serviceChargeIncome']
+      .map((key) => accountIssue(profile, key, scope))
+      .filter(Boolean);
+    const serviceChargePayableMissingMappings = ['serviceChargePayable']
+      .map((key) => accountIssue(profile, key, scope))
+      .filter(Boolean);
+    const missing = settings.tipsEnabled ? [...tipsMissingMappings] : [];
     const chargeKey = requiredChargeAccount(settings.serviceChargeMode);
     if (chargeKey) {
-      const issue = accountIssue(profile, chargeKey, scope);
-      if (issue) missing.push(issue);
+      const chargeIssues = chargeKey === 'serviceChargeIncome'
+        ? serviceChargeIncomeMissingMappings
+        : serviceChargePayableMissingMappings;
+      missing.push(...chargeIssues);
       if (effectiveRate(settings, scope) == null) {
         missing.push({ key: 'serviceChargeRatePct', message: `${register.name}: a service-charge rate is not configured.` });
       }
@@ -197,10 +221,25 @@ async function loadCompanyData(companyId, client = prisma) {
       registerName: register.name,
       missingMappings: missing,
       ready: missing.length === 0,
+      tipsPrerequisites: {
+        ready: tipsMissingMappings.length === 0,
+        missingMappings: tipsMissingMappings,
+      },
+      serviceChargePrerequisites: {
+        income: {
+          ready: serviceChargeIncomeMissingMappings.length === 0,
+          missingMappings: serviceChargeIncomeMissingMappings,
+        },
+        passThrough: {
+          ready: serviceChargePayableMissingMappings.length === 0,
+          missingMappings: serviceChargePayableMissingMappings,
+        },
+      },
     });
   }
   return {
     ...settings,
+    fiscalGateOpen,
     registers: accountRequirements,
     taxClasses: taxClasses.map((taxClass) => ({
       id: taxClass.id,
@@ -278,6 +317,8 @@ async function saveSettings(companyIdValue, userId, payload, req) {
   }
   if (!userId) throw settingsError('RESTAURANT_BILLING_SETTINGS_INVALID', 'A signed-in manager is required to update Restaurant billing settings.');
   const settings = normalizeSettings(payload);
+  const fiscalGateOpen = await isFiscalGateOpen(companyId);
+  assertFiscalTreatmentApproved(settings, fiscalGateOpen);
   const registers = await prisma.posRegister.findMany({
     where: { companyId },
     select: { id: true },
@@ -328,7 +369,10 @@ async function saveSettings(companyIdValue, userId, payload, req) {
 
 module.exports = {
   DEFAULT_SETTINGS,
+  FISCAL_TREATMENT_BLOCK_MESSAGE,
   normalizeSettings,
+  assertFiscalTreatmentApproved,
+  isFiscalGateOpen,
   effectiveRate,
   getSettings,
   saveSettings,

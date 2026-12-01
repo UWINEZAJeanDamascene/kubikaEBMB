@@ -29,10 +29,26 @@ const { normalizeMedicine, validateMedicine, medicineIdentity } =
 function applyPharmacyMedicineValidation(body) {
   if (!body.customFields || typeof body.customFields !== 'object') return null;
   if (!Object.prototype.hasOwnProperty.call(body.customFields, 'pharmacy')) return null;
-  const medicine = normalizeMedicine(body.customFields.pharmacy);
-  const errors = validateMedicine(medicine);
+  const source = body.customFields.pharmacy;
+  const medicine = normalizeMedicine(source);
+  const errors = validateMedicine(medicine, source);
   body.customFields = { ...body.customFields, pharmacy: medicine };
   return Object.keys(errors).length ? errors : null;
+}
+
+function applyPharmacyBatchTrackingPolicy(body, existingProduct = null) {
+  const pharmacyProduct = Object.prototype.hasOwnProperty.call(body.customFields || {}, 'pharmacy')
+    ? body.customFields.pharmacy
+    : existingProduct?.customFields?.pharmacy;
+  if (!pharmacyProduct) return null;
+  if ((body.isStockable ?? existingProduct?.isStockable) === false) {
+    return 'Pharmacy medicines must be stock-tracked so every sale can use an identified batch.';
+  }
+  body.isStockable = true;
+  body.trackingType = 'batch';
+  body.trackBatch = true;
+  body.trackSerialNumbers = false;
+  return null;
 }
 
 function stripEbmProductFields(body) {
@@ -460,6 +476,10 @@ exports.createProduct = async (req, res, next) => {
     if (pharmacyErrors) {
       return res.status(422).json({ success: false, code: 'PHARMACY_MEDICINE_INVALID', errors: pharmacyErrors });
     }
+    const pharmacyTrackingError = applyPharmacyBatchTrackingPolicy(req.body);
+    if (pharmacyTrackingError) {
+      return res.status(422).json({ success: false, code: 'PHARMACY_BATCH_TRACKING_REQUIRED', errors: { trackingType: pharmacyTrackingError } });
+    }
     const barcodeError = validateGs1Barcode(req.body.barcode, req.body.barcodeType);
     if (barcodeError) return res.status(422).json({ success: false, errors: { barcode: barcodeError } });
 
@@ -611,6 +631,21 @@ exports.updateProduct = async (req, res, next) => {
         success: false, 
         message: 'Product not found' 
       });
+    }
+
+    if (product.customFields?.pharmacy
+      && Object.prototype.hasOwnProperty.call(req.body, 'customFields')
+      && !req.body.customFields?.pharmacy) {
+      return res.status(409).json({
+        success: false,
+        code: 'PHARMACY_MEDICINE_CLASSIFICATION_LOCKED',
+        message: 'Pharmacy medicine classification cannot be removed from an existing medicine; this protects batch and expiry traceability.',
+      });
+    }
+
+    const pharmacyTrackingError = applyPharmacyBatchTrackingPolicy(req.body, product);
+    if (pharmacyTrackingError) {
+      return res.status(422).json({ success: false, code: 'PHARMACY_BATCH_TRACKING_REQUIRED', errors: { trackingType: pharmacyTrackingError } });
     }
 
     if (Object.prototype.hasOwnProperty.call(req.body, 'barcode')

@@ -2,6 +2,12 @@ const InventoryBatch = require('../models/InventoryBatch');
 const StockMovement = require('../models/StockMovement');
 const Product = require('../models/Product');
 const Warehouse = require('../models/Warehouse');
+const StockBatch = require('../models/StockBatch');
+const StockSerialNumber = require('../models/StockSerialNumber');
+const StockLevel = require('../models/StockLevel');
+const inventoryService = require('../services/inventoryService');
+const { runInTransaction } = require('../services/transactionService');
+const { isExpiredOn, isValidExpiryDate } = require('../services/pharmacyBatchSafetyService');
 
 // @desc    Get all inventory batches
 // @route   GET /api/stock/batches
@@ -122,113 +128,266 @@ exports.createInventoryBatch = async (req, res, next) => {
       unitCost,
       supplier: supplierId,
       manufacturingDate,
+      serialNumbers: serialNumbersInput,
+      referenceNumber,
       notes
     } = req.body;
-
-    // Validate product exists
-    const product = await Product.findOne({ _id: productId, company: companyId });
-    if (!product) {
-      return res.status(404).json({
-        success: false,
-        message: 'Product not found'
-      });
+    const qty = Number(quantity);
+    const cost = Number(unitCost || 0);
+    const normalizedBatchNumber = String(batchNumber || '').trim().toUpperCase() || null;
+    const normalizedLotNumber = String(lotNumber || '').trim().toUpperCase() || null;
+    const serialNumbers = (Array.isArray(serialNumbersInput) ? serialNumbersInput : String(serialNumbersInput || '').split(/[\s,;]+/))
+      .map((value) => String(value).trim().toUpperCase())
+      .filter(Boolean);
+    if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(cost) || cost < 0) {
+      return res.status(400).json({ success: false, message: 'Quantity must be positive and unit cost must be non-negative.' });
     }
 
-    // Validate warehouse exists
-    const warehouse = await Warehouse.findOne({ _id: warehouseId, company: companyId });
-    if (!warehouse) {
-      return res.status(404).json({
-        success: false,
-        message: 'Warehouse not found'
-      });
-    }
+    const result = await runInTransaction(async (trx) => {
+      const opts = trx ? { session: trx } : {};
+      const productQuery = Product.findOne({ _id: productId, company: companyId });
+      const warehouseQuery = Warehouse.findOne({ _id: warehouseId, company: companyId });
+      const [product, warehouse] = await Promise.all([
+        trx ? productQuery.session(trx) : productQuery,
+        trx ? warehouseQuery.session(trx) : warehouseQuery,
+      ]);
+      if (!product || !warehouse) {
+        throw Object.assign(new Error(!product ? 'Product not found' : 'Warehouse not found'), { status: 404 });
+      }
 
-    // Check if batch with same batch/lot number already exists
-    if (batchNumber || lotNumber) {
-      const existingBatch = await InventoryBatch.findOne({
-        company: companyId,
-        product: productId,
-        warehouse: warehouseId,
-        batchNumber: batchNumber || { $exists: false },
-        lotNumber: lotNumber || { $exists: false },
-        status: { $nin: ['exhausted'] }
-      });
-
-      if (existingBatch) {
-        // Add to existing batch
-        existingBatch.quantity += quantity;
-        existingBatch.availableQuantity += quantity;
-        existingBatch.unitCost = unitCost || existingBatch.unitCost;
-        existingBatch.totalCost = existingBatch.quantity * existingBatch.unitCost;
-        existingBatch.updateStatus();
-        await existingBatch.save();
-
-        return res.status(200).json({
-          success: true,
-          message: 'Quantity added to existing batch',
-          data: existingBatch
+      const pharmacyMedicine = Boolean(product.customFields?.pharmacy);
+      const batchTracked = product.trackingType === 'batch' || product.trackBatch;
+      const serialTracked = product.trackingType === 'serial' || product.trackSerialNumbers;
+      if (pharmacyMedicine && !batchTracked) {
+        throw Object.assign(new Error('Pharmacy medicines must use batch tracking before receiving stock.'), {
+          status: 409, code: 'PHARMACY_BATCH_TRACKING_REQUIRED',
         });
       }
-    }
+      if (batchTracked && !normalizedBatchNumber) {
+        throw Object.assign(new Error('A batch number is required for this batch-tracked product.'), {
+          status: 422, code: pharmacyMedicine ? 'PHARMACY_BATCH_NUMBER_REQUIRED' : 'STOCK_BATCH_REQUIRED',
+        });
+      }
+      if (pharmacyMedicine && !isValidExpiryDate(expiryDate)) {
+        throw Object.assign(new Error('A valid expiry date is required for Pharmacy stock.'), {
+          status: 422, code: 'PHARMACY_BATCH_EXPIRY_REQUIRED',
+        });
+      }
+      if (pharmacyMedicine && isExpiredOn(expiryDate)) {
+        throw Object.assign(new Error('Expired Pharmacy stock cannot be received into saleable inventory.'), {
+          status: 422, code: 'PHARMACY_BATCH_ALREADY_EXPIRED',
+        });
+      }
+      const parsedExpiry = expiryDate ? new Date(expiryDate) : null;
+      const parsedManufacturing = manufacturingDate ? new Date(manufacturingDate) : null;
+      if ((expiryDate && (!parsedExpiry || !Number.isFinite(parsedExpiry.getTime())))
+        || (manufacturingDate && (!parsedManufacturing || !Number.isFinite(parsedManufacturing.getTime())))) {
+        throw Object.assign(new Error('Batch dates must be valid calendar dates.'), { status: 422, code: 'BATCH_DATE_INVALID' });
+      }
+      if (parsedExpiry && parsedManufacturing && parsedExpiry <= parsedManufacturing) {
+        throw Object.assign(new Error('Expiry date must be after manufacture date.'), { status: 422, code: 'BATCH_EXPIRY_INVALID' });
+      }
+      if (serialTracked && (!Number.isInteger(qty) || serialNumbers.length !== qty || new Set(serialNumbers).size !== qty)) {
+        throw Object.assign(new Error('Provide one unique serial number for each received unit.'), { status: 422, code: 'STOCK_SERIALS_REQUIRED' });
+      }
+      if (!serialTracked && serialNumbers.length) {
+        throw Object.assign(new Error('Serial numbers can only be received for serial-tracked products.'), { status: 422, code: 'STOCK_SERIALS_NOT_ALLOWED' });
+      }
 
-    // Create new batch
-    const batch = await InventoryBatch.create({
-      company: companyId,
-      product: productId,
-      warehouse: warehouseId,
-      quantity,
-      availableQuantity: quantity,
-      batchNumber,
-      lotNumber,
-      expiryDate,
-      unitCost: unitCost || 0,
-      totalCost: quantity * (unitCost || 0),
-      supplier: supplierId,
-      manufacturingDate,
-      notes,
-      status: 'active',
-      createdBy: req.user.id
+      const identityPresent = true;
+      const existingInventoryBatch = identityPresent
+        ? await InventoryBatch.findOne({
+          company: companyId,
+          product: productId,
+          warehouse: warehouseId,
+          batchNumber: normalizedBatchNumber,
+          lotNumber: normalizedLotNumber,
+          status: { $nin: ['exhausted'] },
+        }).session(trx || null)
+        : null;
+      let stockBatch = batchTracked
+        ? await StockBatch.findOne({
+          company: companyId,
+          product: productId,
+          warehouse: warehouseId,
+          batchNo: normalizedBatchNumber,
+        }).session(trx || null)
+        : null;
+
+      if (batchTracked && existingInventoryBatch && parsedExpiry && isValidExpiryDate(existingInventoryBatch.expiryDate)
+        && new Date(existingInventoryBatch.expiryDate).toISOString().slice(0, 10) !== parsedExpiry.toISOString().slice(0, 10)) {
+        throw Object.assign(new Error('This Pharmacy batch already has a different or unknown expiry date.'), {
+          status: 409, code: pharmacyMedicine ? 'PHARMACY_BATCH_EXPIRY_MISMATCH' : 'STOCK_BATCH_IDENTITY_MISMATCH',
+        });
+      }
+      if (pharmacyMedicine && existingInventoryBatch && !isValidExpiryDate(existingInventoryBatch.expiryDate)) {
+        throw Object.assign(new Error('This Pharmacy batch has no recorded expiry date. Reconcile its history before receiving more stock.'), {
+          status: 409, code: 'PHARMACY_BATCH_EXPIRY_MISMATCH',
+        });
+      }
+      if (stockBatch && (String(stockBatch.lotNumber || '') !== String(normalizedLotNumber || '')
+        || (parsedExpiry && stockBatch.expiryDate
+          && stockBatch.expiryDate.toISOString().slice(0, 10) !== parsedExpiry.toISOString().slice(0, 10)))) {
+        throw Object.assign(new Error('This batch number is already recorded with a different lot or expiry date.'), {
+          status: 409, code: pharmacyMedicine ? 'PHARMACY_BATCH_EXPIRY_MISMATCH' : 'STOCK_BATCH_IDENTITY_MISMATCH',
+        });
+      }
+      if (pharmacyMedicine && stockBatch && !isValidExpiryDate(stockBatch.expiryDate)) {
+        throw Object.assign(new Error('This Pharmacy batch has no recorded expiry date. Reconcile its history before receiving more stock.'), {
+          status: 409, code: 'PHARMACY_BATCH_EXPIRY_MISMATCH',
+        });
+      }
+      if (existingInventoryBatch && stockBatch
+        && Number(existingInventoryBatch.quantity || 0) !== Number(stockBatch.qtyOnHand || 0)) {
+        throw Object.assign(new Error('The inventory and POS batch ledgers disagree. Reconcile them before receiving more stock.'), {
+          status: 409, code: 'STOCK_BATCH_LEDGER_MISMATCH',
+        });
+      }
+
+      const priorBatchQty = Number(existingInventoryBatch?.quantity ?? stockBatch?.qtyOnHand ?? 0);
+      const priorAvailableQty = Number(existingInventoryBatch?.availableQuantity
+        ?? Math.max(0, priorBatchQty - Number(stockBatch?.reservedQuantity || 0)));
+      let inventoryBatch = existingInventoryBatch;
+      if (inventoryBatch) {
+        inventoryBatch.quantity = priorBatchQty + qty;
+        inventoryBatch.availableQuantity = priorAvailableQty + qty;
+        inventoryBatch.unitCost = inventoryBatch.quantity > 0
+          ? ((priorBatchQty * Number(inventoryBatch.unitCost || 0)) + qty * cost) / inventoryBatch.quantity
+          : cost;
+        inventoryBatch.totalCost = inventoryBatch.quantity * inventoryBatch.unitCost;
+        if (parsedExpiry) inventoryBatch.expiryDate = parsedExpiry;
+        if (parsedManufacturing) inventoryBatch.manufacturingDate = parsedManufacturing;
+        if (supplierId) inventoryBatch.supplier = supplierId;
+        inventoryBatch.status = inventoryBatch.quantity <= 0
+          ? 'exhausted'
+          : inventoryBatch.availableQuantity < inventoryBatch.quantity ? 'partially_used' : 'active';
+        await inventoryBatch.save(opts);
+      } else if (identityPresent) {
+        inventoryBatch = new InventoryBatch({
+          company: companyId,
+          product: productId,
+          warehouse: warehouseId,
+          quantity: priorBatchQty + qty,
+          availableQuantity: priorAvailableQty + qty,
+          batchNumber: normalizedBatchNumber,
+          lotNumber: normalizedLotNumber,
+          expiryDate: parsedExpiry,
+          manufacturingDate: parsedManufacturing,
+          unitCost: cost,
+          totalCost: (priorBatchQty + qty) * cost,
+          supplier: supplierId,
+          status: 'active',
+          receivedDate: new Date(),
+          createdBy: req.user.id,
+          notes,
+        });
+        await inventoryBatch.save(opts);
+      }
+
+      if (batchTracked) {
+        if (!stockBatch) {
+          stockBatch = new StockBatch({
+            company: companyId,
+            product: productId,
+            warehouse: warehouseId,
+            batchNo: normalizedBatchNumber,
+            lotNumber: normalizedLotNumber,
+            qtyReceived: priorBatchQty + qty,
+            qtyOnHand: priorBatchQty + qty,
+            reservedQuantity: 0,
+            unitCost: inventoryBatch?.unitCost || cost,
+            manufactureDate: parsedManufacturing,
+            expiryDate: parsedExpiry,
+            notes,
+          });
+          await stockBatch.save(opts);
+        } else {
+          stockBatch.qtyReceived = Number(stockBatch.qtyReceived || 0) + qty;
+          stockBatch.qtyOnHand = Number(stockBatch.qtyOnHand || 0) + qty;
+          stockBatch.unitCost = stockBatch.qtyOnHand > 0
+            ? ((priorBatchQty * Number(stockBatch.unitCost || 0)) + qty * cost) / stockBatch.qtyOnHand
+            : cost;
+          if (parsedManufacturing) stockBatch.manufactureDate = parsedManufacturing;
+          if (parsedExpiry) stockBatch.expiryDate = parsedExpiry;
+          await stockBatch.save(opts);
+        }
+      }
+
+      if (serialTracked) {
+        const existingSerials = await StockSerialNumber.find({
+          company: companyId, product: productId, serialNo: { $in: serialNumbers },
+        }).session(trx || null).lean();
+        if (existingSerials.length) {
+          throw Object.assign(new Error('One or more serial numbers already exist for this product.'), {
+            status: 409, code: 'STOCK_SERIAL_DUPLICATE',
+          });
+        }
+      }
+
+      const previousStock = Number(product.currentStock || 0);
+      const newStock = previousStock + qty;
+      const previousAverage = Number(product.averageCost || 0);
+      product.currentStock = newStock;
+      product.averageCost = newStock > 0 ? ((previousStock * previousAverage) + qty * cost) / newStock : cost;
+      product.lastSupplyDate = new Date();
+      if (supplierId) product.supplier = supplierId;
+      await product.save(opts);
+
+      const movementReference = String(referenceNumber || `INVBATCH-${Date.now()}`).trim();
+      const movement = await StockMovement.create({
+        company: companyId,
+        product: productId,
+        type: 'in',
+        reason: 'purchase',
+        quantity: qty,
+        previousStock,
+        newStock,
+        unitCost: cost,
+        totalCost: qty * cost,
+        supplier: supplierId,
+        warehouse: warehouseId,
+        batchNumber: normalizedBatchNumber,
+        lotNumber: normalizedLotNumber,
+        expiryDate: parsedExpiry,
+        serialNumbers: serialTracked ? serialNumbers : [],
+        referenceType: 'purchase',
+        referenceNumber: movementReference,
+        notes: notes || `Inventory batch ${normalizedBatchNumber || normalizedLotNumber || movementReference}`,
+        performedBy: req.user.id,
+        movementDate: new Date(),
+      }, opts);
+
+      if (serialTracked) {
+        await StockSerialNumber.create(serialNumbers.map((serialNo) => ({
+          company: companyId,
+          product: productId,
+          warehouse: warehouseId,
+          serialNo,
+          batch: stockBatch?._id || null,
+          unitCost: cost,
+          status: 'in_stock',
+          notes: `Received via stock movement ${movement._id}`,
+        })), opts);
+      }
+
+      await StockLevel.recalculateWAC(companyId, productId, warehouseId, qty, cost);
+      await inventoryService.createLayer(companyId, productId, qty, cost, {
+        sourceType: 'purchase', sourceId: movement._id,
+      }, { session: trx || null, userId: req.user.id, warehouse: warehouseId });
+      return { inventoryBatch, movement, warehouse };
     });
 
-    // Update product stock (coerce numeric values)
-    product.currentStock = Number(product.currentStock || 0) + Number(quantity);
-    if (unitCost) {
-      const totalValue = (Number(product.currentStock || 0) * Number(product.averageCost || 0)) + (Number(quantity) * Number(unitCost));
-      product.averageCost = totalValue / Number(product.currentStock || 1);
+    if (result.inventoryBatch) {
+      await result.inventoryBatch.populate([
+        { path: 'product', select: 'name sku' },
+        { path: 'warehouse', select: 'name code' },
+      ]);
     }
-    product.lastSupplyDate = new Date();
-    await product.save();
-
-    // Create stock movement
-    await StockMovement.create({
-      company: companyId,
-      product: productId,
-      type: 'in',
-      reason: 'purchase',
-      quantity,
-      previousStock: product.currentStock - quantity,
-      newStock: product.currentStock,
-      unitCost,
-      totalCost: quantity * (unitCost || 0),
-      supplier: supplierId,
-      batchNumber,
-      lotNumber,
-      expiryDate,
-      referenceType: 'purchase',
-      notes: `Batch: ${batchNumber || 'N/A'}`,
-      performedBy: req.user.id,
-      movementDate: new Date()
-    });
-
-    await batch.populate([
-      { path: 'product', select: 'name sku' },
-      { path: 'warehouse', select: 'name code' }
-    ]);
-
     res.status(201).json({
       success: true,
-      message: 'Inventory batch created successfully',
-      data: batch
+      message: 'Inventory batch received successfully',
+      data: result.inventoryBatch || result.movement,
+      movement: result.movement,
     });
   } catch (error) {
     next(error);
@@ -249,6 +408,14 @@ exports.updateInventoryBatch = async (req, res, next) => {
         success: false,
         message: 'Inventory batch not found'
       });
+    }
+
+    const product = await Product.findOne({ _id: batch.product, company: companyId }).select('customFields trackingType').lean();
+    if (product?.customFields?.pharmacy) {
+      const nextExpiryDate = Object.prototype.hasOwnProperty.call(req.body, 'expiryDate') ? req.body.expiryDate : batch.expiryDate;
+      if (String(product.trackingType || '').toLowerCase() !== 'batch' || !isValidExpiryDate(nextExpiryDate)) {
+        return res.status(422).json({ success: false, code: 'PHARMACY_BATCH_EXPIRY_REQUIRED', message: 'A Pharmacy batch must retain batch tracking and a valid expiry date.' });
+      }
     }
 
     // Prevent changing quantity through update (use consume/receive methods)

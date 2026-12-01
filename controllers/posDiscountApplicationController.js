@@ -1,9 +1,14 @@
 'use strict';
 
 const Product = require('../models/Product');
+const Client = require('../models/Client');
 const { prisma, dbClient } = require('../lib/prisma');
 const { getWarehousePriceListPrices, effectivePrice } = require('../services/priceListService');
 const { resolveWholesaleLine } = require('../utils/posWholesalePricing');
+const {
+  normalizePharmacySellingConfig,
+  resolvePharmacySellingUnit,
+} = require('../utils/pharmacySellingUnitPricing');
 const { resolveProductTaxRate } = require('../services/posCheckoutCoreService');
 const {
   DEFAULT_DISCOUNT_SETTINGS,
@@ -62,21 +67,59 @@ exports.apply = async (req, res, next) => {
       }),
       getWarehousePriceListPrices(companyId, warehouseId, productIds),
     ]);
+    const rawProductById = new Map(products.map((product) => [String(product._id), product]));
+    const isPharmacyTill = String(register.systemTillType || '').toLowerCase() === 'pharmacy';
+    const customer = isPharmacyTill && req.body?.clientId
+      ? await Client.findOne({ _id: req.body.clientId, company: companyId }).select('groupTag').lean()
+      : null;
     const baseQuantityByProduct = new Map();
     for (const item of items) {
       const productId = String(item?.productId || '');
-      baseQuantityByProduct.set(productId, (baseQuantityByProduct.get(productId) || 0) + Number(item?.quantity || 0));
+      const product = rawProductById.get(productId);
+      const unit = isPharmacyTill && product && item?.salesUnitCode
+        ? normalizePharmacySellingConfig(product)
+          .units.find((entry) => entry.code === String(item.salesUnitCode).toLowerCase())
+        : null;
+      baseQuantityByProduct.set(
+        productId,
+        (baseQuantityByProduct.get(productId) || 0) + Number(item?.quantity || 0) * (unit?.baseQuantity || 1),
+      );
     }
     const productsById = new Map(products.map((product) => {
       const id = String(product._id);
       const storePrice = effectivePrice(id, product.sellingPrice, priceListPricing.priceByProduct);
-      const wholesalePrice = resolveWholesaleLine({ product, quantity: baseQuantityByProduct.get(id) || 0, basePrice: storePrice, totalBaseQuantity: baseQuantityByProduct.get(id) || 0 });
+      const wholesalePrice = isPharmacyTill
+        ? { unitPrice: storePrice }
+        : resolveWholesaleLine({ product, quantity: baseQuantityByProduct.get(id) || 0, basePrice: storePrice, totalBaseQuantity: baseQuantityByProduct.get(id) || 0 });
       return [id, {
         ...product,
         sellingPrice: wholesalePrice.unitPrice,
         taxRate: resolveProductTaxRate(product),
       }];
     }));
+    const priceByLine = new Map();
+    if (isPharmacyTill) {
+      for (const [index, item] of items.entries()) {
+        const product = rawProductById.get(String(item?.productId || ''));
+        if (!product) continue;
+        const basePrice = effectivePrice(String(product._id), product.sellingPrice, priceListPricing.priceByProduct);
+        const sellingLine = resolvePharmacySellingUnit({
+          product,
+          quantity: Number(item.quantity),
+          salesUnitCode: item.salesUnitCode,
+          basePrice,
+          customerGroupTag: customer?.groupTag,
+        });
+        if (sellingLine.error) {
+          return res.status(409).json({
+            success: false,
+            code: 'PHARMACY_SELLING_UNIT_CHANGED',
+            message: sellingLine.error,
+          });
+        }
+        priceByLine.set(index, sellingLine.salesUnitPrice);
+      }
+    }
     const settings = normalizeStoredDiscountSettings(
       settingsRow?.posDiscountSettings || DEFAULT_DISCOUNT_SETTINGS,
     );
@@ -90,6 +133,7 @@ exports.apply = async (req, res, next) => {
     const quote = calculateDiscountApplication({
       items,
       productsById,
+      priceByLine,
       restrictedCategoryIds: new Set(categories.map((category) => String(category.id))),
       discountSettings: settings,
       roleIds: roleAssignments.map((assignment) => assignment.roleId),

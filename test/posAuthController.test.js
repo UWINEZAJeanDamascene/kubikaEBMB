@@ -241,8 +241,14 @@ describe('POS authentication endpoints', () => {
 
     expect(token.exp - token.iat).toBe(15 * 60);
     expect(tx.posSession.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ deviceId: 'device-1' }),
+      data: expect.objectContaining({
+        deviceId: 'device-1',
+        refreshTokenHash: expect.any(String),
+        refreshExpiresAt: expect.any(Date),
+      }),
     }));
+    expect(tx.posSession.update).not.toHaveBeenCalled();
+    expect(prisma.$transaction.mock.calls.at(-1)[1]).toEqual({ maxWait: 10000, timeout: 15000 });
     expect(res.body.data.refreshToken).toBeTruthy();
     expect(res.body.data.refreshExpiresAt).toBeTruthy();
     expect(JSON.stringify(res.body)).not.toContain(PIN);

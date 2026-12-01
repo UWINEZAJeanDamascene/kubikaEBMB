@@ -7,6 +7,7 @@ const accountingBuilders = require('./posAccountingBuilders');
 const accountingProfileService = require('./posAccountingProfileService');
 const accountingPostingService = require('./posAccountingPostingService');
 const shiftLinkService = require('./posShiftLinkService');
+const billingSettingsService = require('./posRestaurantBillingSettingsService');
 const { writePosAuditLog, requestIp } = require('./posAuditService');
 
 const ID_PATTERN = /^[a-f\d]{24}$/i;
@@ -118,6 +119,11 @@ async function lockTipSettings(tx, companyId) {
   if (!settings?.tipsEnabled) {
     throw fail('RESTAURANT_TIPS_DISABLED', 'Cash tips are not enabled for this company.', 409);
   }
+  const fiscalGateOpen = await billingSettingsService.isFiscalGateOpen(companyId);
+  billingSettingsService.assertFiscalTreatmentApproved(
+    { tipsEnabled: true, serviceChargeMode: 'off' },
+    fiscalGateOpen,
+  );
   return settings;
 }
 
@@ -350,12 +356,15 @@ async function captureCashTip(req, billIdValue) {
 
 async function getCaptureSettings(req) {
   const actor = contextFor(req);
-  const settings = await prisma.restaurantBillingSettings.findUnique({
-    where: { companyId: actor.companyId },
-    select: { tipsEnabled: true, largeTipConfirmationPct: true },
-  });
+  const [settings, fiscalGateOpen] = await Promise.all([
+    prisma.restaurantBillingSettings.findUnique({
+      where: { companyId: actor.companyId },
+      select: { tipsEnabled: true, largeTipConfirmationPct: true },
+    }),
+    billingSettingsService.isFiscalGateOpen(actor.companyId),
+  ]);
   return {
-    tipsEnabled: Boolean(settings?.tipsEnabled),
+    tipsEnabled: Boolean(settings?.tipsEnabled && fiscalGateOpen),
     largeTipConfirmationPct: Number(settings?.largeTipConfirmationPct ?? 100),
   };
 }
@@ -432,7 +441,6 @@ async function payWaiterTips(req) {
       }
       return { payout: existing, replayed: true };
     }
-    await lockTipSettings(tx, actor.companyId);
     const waiter = await tx.user.findFirst({
       where: { id: waiterId, companyId: actor.companyId, isActive: true },
       select: { id: true },
@@ -503,7 +511,6 @@ async function reverseCashTip(req, tipIdValue) {
       }
       return { reversal: existing, replayed: true };
     }
-    await lockTipSettings(tx, actor.companyId);
     const tip = await tx.restaurantTip.findFirst({
       where: { id: tipId, companyId: actor.companyId },
     });

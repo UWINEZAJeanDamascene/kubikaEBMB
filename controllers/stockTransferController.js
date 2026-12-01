@@ -110,6 +110,16 @@ exports.confirm = async (req, res, next) => {
           code: "INSUFFICIENT_STOCK",
           product: err.product,
         });
+    if (["INSUFFICIENT_BATCH_STOCK", "BATCH_LEDGER_MISMATCH", "PHARMACY_BATCH_EXPIRY_REQUIRED"].includes(err.code)) {
+      return res.status(err.code === "INSUFFICIENT_BATCH_STOCK" ? 409 : 422).json({
+        success: false,
+        code: err.code,
+        product: err.product,
+        message: err.code === "PHARMACY_BATCH_EXPIRY_REQUIRED"
+          ? "A Pharmacy batch is missing a valid, unexpired expiry date. Correct the source lot before dispatch."
+          : "The batch inventory and POS lot ledgers do not agree. Reconcile the source batches before dispatch.",
+      });
+    }
     if (["INVALID_STATUS", "SAME_WAREHOUSE", "ACTOR_REQUIRED", "EMPTY_TRANSFER"].includes(err.code)) {
       return res.status(err.code === "SAME_WAREHOUSE" ? 422 : 400).json({ success: false, code: err.code });
     }
@@ -128,8 +138,8 @@ exports.receive = async (req, res, next) => {
     });
     res.json({ success: true, data: transfer });
   } catch (err) {
-    if (["INVALID_STATUS", "INVALID_RECEIPT", "INVALID_RECEIPT_IDENTITY", "ACTOR_REQUIRED"].includes(err.code)) {
-      return res.status(err.code === "INVALID_STATUS" ? 400 : 422).json({ success: false, code: err.code, message: err.message });
+    if (["INVALID_STATUS", "INVALID_RECEIPT", "INVALID_RECEIPT_IDENTITY", "ACTOR_REQUIRED", "BATCH_LEDGER_MISMATCH"].includes(err.code)) {
+      return res.status(err.code === "INVALID_STATUS" ? 400 : err.code === "BATCH_LEDGER_MISMATCH" ? 409 : 422).json({ success: false, code: err.code, message: err.message });
     }
     next(err);
   }

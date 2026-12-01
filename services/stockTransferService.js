@@ -6,6 +6,7 @@ const { dbClient } = require('../lib/prisma');
 const { loadLineProducts, getLineProduct } = require('../utils/lineProducts');
 const StockMovement = require('../models/StockMovement');
 const { runInTransaction } = require('./transactionService');
+const { calendarDay, isExpiredOn, isPharmacyProduct, isValidExpiryDate } = require('./pharmacyBatchSafetyService');
 
 async function _ensureActiveAndStockable(productIds, companyId) {
   const products = await loadLineProducts(Product, productIds.map((product) => ({ product })), companyId);
@@ -286,6 +287,52 @@ function batchIdentityKey(batch) {
   return `${String(batch.batchNumber || '').trim().toUpperCase()}|${String(batch.lotNumber || '').trim().toUpperCase()}`;
 }
 
+async function receiveStockBatch(db, transfer, line, batch, quantity, unitCost, receivedAt) {
+  if (!batch.batchNumber) throw { code: 'INVALID_RECEIPT_IDENTITY' };
+  const companyId = transferId(transfer.company);
+  const productId = transferId(line.product);
+  const warehouseId = transferId(transfer.toWarehouse);
+  const batchNo = String(batch.batchNumber).trim();
+  const lotNumber = String(batch.lotNumber || '').trim() || null;
+  const expiryDate = batch.expiryDate || null;
+  const existing = await db.stockBatch.findFirst({
+    where: { companyId, productId, warehouseId, batchNo },
+  });
+  if (existing && (String(existing.lotNumber || '') !== String(lotNumber || '')
+    || calendarDay(existing.expiryDate) !== calendarDay(expiryDate))) {
+    throw { code: 'BATCH_LEDGER_MISMATCH', product: productId };
+  }
+  if (existing) {
+    await db.stockBatch.update({
+      where: { id: existing.id },
+      data: {
+        qtyReceived: { increment: quantity },
+        qtyOnHand: { increment: quantity },
+      },
+    });
+  } else {
+    await db.stockBatch.create({
+      data: {
+        id: generateObjectId(),
+        companyId,
+        productId,
+        warehouseId,
+        batchNo,
+        lotNumber,
+        expiryDate,
+        qtyReceived: quantity,
+        qtyOnHand: quantity,
+        reservedQuantity: 0,
+        unitCost,
+        recallStatus: 'active',
+        isQuarantined: false,
+        notes: `Received through stock transfer ${transferId(transfer._id)}`,
+      },
+    });
+  }
+  return receivedAt;
+}
+
 async function readTransfer(transferIdValue, session) {
   const transfer = await StockTransfer.findById(transferIdValue).session(session);
   if (!transfer) throw { code: 'NOT_FOUND' };
@@ -305,8 +352,8 @@ async function allocateTransferIdentity(db, line, product, transfer, session) {
       companyId: transferId(transfer.company),
       productId,
       warehouseId: transferId(transfer.fromWarehouse),
-      isQuarantined: true,
       qtyOnHand: { gt: 0 },
+      OR: [{ isQuarantined: true }, { recallStatus: { not: 'active' } }],
     },
     select: { id: true, batchNo: true },
     take: 1000,
@@ -323,9 +370,32 @@ async function allocateTransferIdentity(db, line, product, transfer, session) {
       ...(quarantinedBatchNumbers.length ? { batchNumber: { notIn: quarantinedBatchNumbers } } : {}),
       ...(requestedBatchNumbers.length ? { batchNumber: { in: requestedBatchNumbers } } : {}),
     },
-    orderBy: [{ receivedDate: 'asc' }, { id: 'asc' }],
+    orderBy: isPharmacyProduct(product)
+      ? [{ expiryDate: 'asc' }, { receivedDate: 'asc' }, { id: 'asc' }]
+      : [{ receivedDate: 'asc' }, { id: 'asc' }],
     take: 500,
   });
+  const tracksBatches = Boolean(product.trackBatch || batches.length);
+  const stockBatchRows = tracksBatches ? await db.stockBatch.findMany({
+    where: {
+      companyId: transferId(transfer.company),
+      productId,
+      warehouseId: transferId(transfer.fromWarehouse),
+      qtyOnHand: { gt: 0 },
+    },
+    select: {
+      id: true,
+      batchNo: true,
+      lotNumber: true,
+      expiryDate: true,
+      qtyOnHand: true,
+      reservedQuantity: true,
+      isQuarantined: true,
+      recallStatus: true,
+    },
+    take: 1000,
+  }) : [];
+  const stockBatchByNo = new Map(stockBatchRows.map((batch) => [String(batch.batchNo || '').trim().toUpperCase(), batch]));
   const batchAllocations = [];
   let remaining = qty;
   for (const batch of batches) {
@@ -333,6 +403,33 @@ async function allocateTransferIdentity(db, line, product, transfer, session) {
     const available = qtyNumber(batch.availableQuantity);
     const take = Math.min(available, remaining);
     if (take <= 0) continue;
+    const batchNumber = String(batch.batchNumber || '').trim();
+    const sourceStockBatch = tracksBatches ? stockBatchByNo.get(batchNumber.toUpperCase()) : null;
+    if (tracksBatches) {
+      if (!batchNumber || !sourceStockBatch
+        || sourceStockBatch.isQuarantined
+        || String(sourceStockBatch.recallStatus || 'active').toLowerCase() !== 'active'
+        || qtyNumber(sourceStockBatch.qtyOnHand) - qtyNumber(sourceStockBatch.reservedQuantity) < take
+        || calendarDay(sourceStockBatch.expiryDate) !== calendarDay(batch.expiryDate)) {
+        throw { code: 'BATCH_LEDGER_MISMATCH', product: productId };
+      }
+      if (isPharmacyProduct(product)
+        && (!isValidExpiryDate(batch.expiryDate) || isExpiredOn(batch.expiryDate))) {
+        throw { code: 'PHARMACY_BATCH_EXPIRY_REQUIRED', product: productId };
+      }
+      const stockBatchUpdate = await db.stockBatch.updateMany({
+        where: {
+          id: sourceStockBatch.id,
+          qtyOnHand: { gte: take + qtyNumber(sourceStockBatch.reservedQuantity) },
+          reservedQuantity: sourceStockBatch.reservedQuantity,
+          isQuarantined: false,
+          recallStatus: 'active',
+        },
+        data: { qtyOnHand: { decrement: take } },
+      });
+      if (stockBatchUpdate.count !== 1) throw { code: 'BATCH_LEDGER_MISMATCH', product: productId };
+      sourceStockBatch.qtyOnHand = qtyNumber(sourceStockBatch.qtyOnHand) - take;
+    }
     await db.inventoryBatch.update({
       where: { id: batch.id },
       data: {
@@ -588,6 +685,7 @@ async function receiveTransfer(transferIdValue, opts = {}) {
       return {
         ...line,
         trackBatch: Boolean(product?.trackBatch || line.inventoryIdentity?.batches?.length),
+        requireBatchExpiry: isPharmacyProduct(product),
         trackSerialNumbers: Boolean(product?.trackSerialNumbers || line.inventoryIdentity?.serialNumbers?.length),
       };
     }), receiptLines);
@@ -621,6 +719,9 @@ async function receiveTransfer(transferIdValue, opts = {}) {
             status: { in: ['active', 'partially_used'] },
           },
         });
+        if (existing && calendarDay(existing.expiryDate) !== calendarDay(shippedBatch.expiryDate)) {
+          throw { code: 'BATCH_LEDGER_MISMATCH', product: productId };
+        }
         if (existing) {
           await db.inventoryBatch.update({
             where: { id: existing.id },
@@ -650,6 +751,7 @@ async function receiveTransfer(transferIdValue, opts = {}) {
             },
           });
         }
+        await receiveStockBatch(db, transfer, line, shippedBatch, quantity, unitCost, at);
         remainingBatchQty -= quantity;
       }
       if (remainingBatchQty > 0 && product?.trackBatch) {
@@ -667,6 +769,7 @@ async function receiveTransfer(transferIdValue, opts = {}) {
               warehouseId: transferId(transfer.toWarehouse),
               batchNumber: extra.batchNumber || null,
               lotNumber: extra.lotNumber || null,
+              expiryDate: extra.expiryDate || null,
               quantity,
               availableQuantity: quantity,
               reservedQuantity: 0,
@@ -676,6 +779,7 @@ async function receiveTransfer(transferIdValue, opts = {}) {
               receivedDate: at,
             },
           });
+          await receiveStockBatch(db, transfer, line, extra, quantity, unitCost, at);
           remainingBatchQty -= quantity;
         }
       }

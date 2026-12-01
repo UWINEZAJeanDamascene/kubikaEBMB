@@ -10,7 +10,7 @@ const POS_SYNC_SCHEMA_VERSION = 2;
 const POS_APP_MINIMUM_VERSION = '0.0.1';
 const POS_APP_CURRENT_VERSION = '0.0.1';
 const POS_SYNC_PAYMENT_FLOWS = Object.freeze(['LEGACY', 'PAYMENTS_V2']);
-const POS_SYNC_OPERATION_TYPES = Object.freeze(['SALE_COMPLETE', 'CASH_MOVEMENT']);
+const POS_SYNC_OPERATION_TYPES = Object.freeze(['SALE_COMPLETE', 'CASH_MOVEMENT', 'RESTAURANT_COMMAND']);
 const POS_SYNC_OPERATION_STATES = Object.freeze([
   'pending',
   'syncing',

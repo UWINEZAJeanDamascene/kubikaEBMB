@@ -35,6 +35,8 @@ function transaction({ batchQuantity = 8, batchReserved = 3 } = {}) {
           qtyOnHand: batchQuantity,
           reservedQuantity: batchReserved,
           unitCost: 2.5,
+          expiryDate: new Date('2027-06-30T00:00:00.000Z'),
+          createdAt: new Date('2026-01-01T00:00:00.000Z'),
         }];
       }
       throw new Error(`Unexpected SQL query: ${query}`);
@@ -89,6 +91,77 @@ describe('Pharmacy pending stock reservations', () => {
     expect(tx.$executeRawUnsafe).not.toHaveBeenCalled();
   });
 
+  test('reserves the explicitly selected batch using base-unit allocation quantity', async () => {
+    const tx = transaction();
+    const selectedStockUpdate = stockUpdate();
+    selectedStockUpdate.lineData.batchAllocations = [{
+      batchId: '507f1f77bcf86cd799439003',
+      quantity: 4,
+    }];
+
+    const result = await reservePharmacyPendingSale(tx, {
+      companyId: '507f1f77bcf86cd799439010',
+      invoiceId: '507f1f77bcf86cd799439011',
+      registerId: '507f1f77bcf86cd799439012',
+      stockUpdates: [selectedStockUpdate],
+    });
+
+    expect(result.lines[0].allocations).toEqual([{
+      batchId: '507f1f77bcf86cd799439003',
+      batchNo: 'BATCH-1',
+      quantity: 4,
+    }]);
+    expect(tx.$queryRawUnsafe.mock.calls[2][0]).toContain('ORDER BY expiry_date ASC');
+    expect(tx.$queryRawUnsafe.mock.calls[2].slice(1)).toEqual([
+      '507f1f77bcf86cd799439010',
+      '507f1f77bcf86cd799439001',
+      '507f1f77bcf86cd799439002',
+    ]);
+  });
+
+  test('rejects a later-expiry batch override before reserving any stock', async () => {
+    const tx = transaction();
+    const selectedStockUpdate = stockUpdate();
+    selectedStockUpdate.lineData.batchAllocations = [{
+      batchId: '507f1f77bcf86cd799439003',
+      quantity: 4,
+    }];
+    tx.$queryRawUnsafe.mockImplementation(async (query) => {
+      if (query.includes('SELECT qty_on_hand AS "qtyOnHand"')) return [{ qtyOnHand: 20, qtyReserved: 2 }];
+      if (query.includes('COALESCE(SUM(qty_on_hand)')) return [{ quantity: '0' }];
+      if (query.includes('SELECT id, batch_no AS "batchNo"')) return [
+        { id: '507f1f77bcf86cd799439004', batchNo: 'EARLY', qtyOnHand: 8, reservedQuantity: 0, unitCost: 2, expiryDate: new Date('2027-01-01'), createdAt: new Date('2026-01-01') },
+        { id: '507f1f77bcf86cd799439003', batchNo: 'LATE', qtyOnHand: 8, reservedQuantity: 0, unitCost: 3, expiryDate: new Date('2028-01-01'), createdAt: new Date('2026-01-01') },
+      ];
+      throw new Error(`Unexpected SQL query: ${query}`);
+    });
+
+    await expect(reservePharmacyPendingSale(tx, {
+      companyId: '507f1f77bcf86cd799439010',
+      invoiceId: '507f1f77bcf86cd799439011',
+      registerId: '507f1f77bcf86cd799439012',
+      stockUpdates: [selectedStockUpdate],
+    })).rejects.toMatchObject({ code: 'POS_PHARMACY_FEFO_REQUIRED' });
+    expect(tx.$executeRawUnsafe).not.toHaveBeenCalled();
+  });
+
+  test('rejects duplicate selected batch reservations before updating stock', async () => {
+    const tx = transaction();
+    const selectedStockUpdate = stockUpdate();
+    selectedStockUpdate.lineData.batchAllocations = [
+      { batchId: '507f1f77bcf86cd799439003', quantity: 2 },
+      { batchId: '507f1f77bcf86cd799439003', quantity: 2 },
+    ];
+
+    await expect(reservePharmacyPendingSale(tx, {
+      companyId: '507f1f77bcf86cd799439010',
+      invoiceId: '507f1f77bcf86cd799439011',
+      registerId: '507f1f77bcf86cd799439012',
+      stockUpdates: [selectedStockUpdate],
+    })).rejects.toMatchObject({ code: 'POS_PHARMACY_BATCH_RESERVATION_INVALID' });
+    expect(tx.$executeRawUnsafe).not.toHaveBeenCalled();
+  });
+
   test('consumes only the exact reserved batch quantity and decrements its legacy batch once', async () => {
     const tx = {
       $queryRawUnsafe: jest.fn().mockResolvedValue([{
@@ -98,7 +171,7 @@ describe('Pharmacy pending stock reservations', () => {
         reservedQuantity: 4,
         recallStatus: 'active',
         isQuarantined: false,
-        expiryDate: null,
+        expiryDate: new Date('2027-06-30T00:00:00.000Z'),
       }]),
       $executeRawUnsafe: jest.fn().mockResolvedValue(1),
     };

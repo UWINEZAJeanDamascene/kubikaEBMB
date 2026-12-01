@@ -6,6 +6,7 @@ const Client = require('../models/Client');
 const Warehouse = require('../models/Warehouse');
 const StockBatch = require('../models/StockBatch');
 const { dbClient } = require('../lib/prisma');
+const { batchStatus } = require('../services/pharmacyBatchSafetyService');
 
 function bindPosUser(req, res) {
   const auth = req.posAuthContext;
@@ -27,6 +28,20 @@ function bindPosUser(req, res) {
     registerId: String(auth.register.code),
     deviceId: String(auth.posDevice?.deviceId || auth.register.claimedDeviceId || ''),
   };
+  const branchId = String(auth.register.branchId || '');
+  if (branchId) {
+    const requestedWarehouseId = String(req.query?.warehouseId || req.body?.warehouseId || '');
+    if (requestedWarehouseId && requestedWarehouseId !== branchId) {
+      res.status(403).json({
+        success: false,
+        code: 'PHARMACY_BRANCH_WAREHOUSE_MISMATCH',
+        message: 'This Pharmacy register can only sell stock from its assigned branch.',
+      });
+      return false;
+    }
+    req.query = { ...req.query, warehouseId: branchId };
+    req.body = { ...req.body, warehouseId: branchId };
+  }
   return true;
 }
 
@@ -42,6 +57,7 @@ exports.listWarehouses = async (req, res, next) => {
     const warehouses = await Warehouse.find({
       company: req.user.company._id,
       isActive: { $ne: false },
+      ...(req.posAuthContext?.register?.branchId ? { _id: String(req.posAuthContext.register.branchId) } : {}),
     }).sort({ name: 1 });
     return res.json({
       success: true,
@@ -79,7 +95,7 @@ exports.searchCustomers = async (req, res, next) => {
         { code: { $regex: escapedSearch, $options: 'i' } },
       ],
     })
-      .select('name code contact')
+      .select('name code contact groupTag')
       .limit(20)
       .lean();
 
@@ -90,6 +106,7 @@ exports.searchCustomers = async (req, res, next) => {
         name: String(customer.name || ''),
         code: String(customer.code || ''),
         phone: typeof customer.contact?.phone === 'string' ? customer.contact.phone : null,
+        groupTag: typeof customer.groupTag === 'string' ? customer.groupTag : null,
       })),
     });
   } catch (error) {
@@ -114,7 +131,7 @@ exports.getCustomer = async (req, res, next) => {
       isActive: true,
       isWalkIn: { $ne: true },
     })
-      .select('name code contact')
+      .select('name code contact groupTag')
       .lean();
     if (!customer) {
       return res.status(404).json({
@@ -130,6 +147,7 @@ exports.getCustomer = async (req, res, next) => {
         name: String(customer.name || ''),
         code: String(customer.code || ''),
         phone: typeof customer.contact?.phone === 'string' ? customer.contact.phone : null,
+        groupTag: typeof customer.groupTag === 'string' ? customer.groupTag : null,
       },
     });
   } catch (error) {
@@ -221,6 +239,7 @@ exports.listBatches = async (req, res, next) => {
       qtyOnHand: { $gt: 0 },
       isQuarantined: { $ne: true },
       recallStatus: 'active',
+      expiryDate: { $ne: null },
     }).sort({ expiryDate: 1, createdAt: 1 });
     const data = batches
       .map((batch) => {
@@ -232,11 +251,12 @@ exports.listBatches = async (req, res, next) => {
           id: String(batch._id),
           batchNo: String(batch.batchNo || ''),
           expiryDate: batch.expiryDate || null,
+          pharmacyPriceCeiling: batch.pharmacyPriceCeiling == null ? null : Number(batch.pharmacyPriceCeiling),
           availableQuantity,
         };
       })
       .filter((batch) => batch.availableQuantity > 0
-        && (!batch.expiryDate || new Date(batch.expiryDate).getTime() >= Date.now()));
+        && batchStatus({ expiryDate: batch.expiryDate }) === 'saleable');
     return res.json({ success: true, data });
   } catch (error) {
     return next(error);

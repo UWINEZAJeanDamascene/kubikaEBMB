@@ -313,18 +313,33 @@ async function endUserSessionsForRegisterPolicy(tx, req, companyId, userId, regi
 }
 
 async function createSession(tx, companyId, registerId, userId, deviceId, now) {
-  return tx.posSession.create({
+  const sessionData = {
+    id: generateObjectId(),
+    companyId: String(companyId),
+    registerId: String(registerId),
+    deviceId: String(deviceId),
+    userId: String(userId),
+    status: 'active',
+    startedAt: now,
+    lastActivityAt: now,
+  };
+  const tokens = createPosSessionTokens(sessionData);
+  const session = await tx.posSession.create({
     data: {
-      id: generateObjectId(),
-      companyId: String(companyId),
-      registerId: String(registerId),
-      deviceId: String(deviceId),
-      userId: String(userId),
-      status: 'active',
-      startedAt: now,
-      lastActivityAt: now,
+      ...sessionData,
+      refreshTokenHash: tokens.refreshTokenHash,
+      refreshExpiresAt: tokens.refreshExpiresAt,
     },
   });
+  return {
+    session,
+    tokens: {
+      sessionToken: tokens.token,
+      expiresAt: tokens.expiresAt.toISOString(),
+      refreshToken: tokens.refreshToken,
+      refreshExpiresAt: tokens.refreshExpiresAt.toISOString(),
+    },
+  };
 }
 
 async function loadPosSession(req, allowedStatuses = ['active']) {
@@ -332,20 +347,6 @@ async function loadPosSession(req, allowedStatuses = ['active']) {
   const context = await resolvePosSession(req, allowedStatuses);
   if (!context.error) req.posAuthContext = context;
   return context;
-}
-
-async function tokenResponse(tx, session) {
-  const tokens = createPosSessionTokens(session);
-  await tx.posSession.update({
-    where: { id: session.id },
-    data: { refreshTokenHash: tokens.refreshTokenHash, refreshExpiresAt: tokens.refreshExpiresAt },
-  });
-  return {
-    sessionToken: tokens.token,
-    expiresAt: tokens.expiresAt.toISOString(),
-    refreshToken: tokens.refreshToken,
-    refreshExpiresAt: tokens.refreshExpiresAt.toISOString(),
-  };
 }
 
 exports.pinLogin = async (req, res, next) => {
@@ -402,7 +403,8 @@ exports.pinLogin = async (req, res, next) => {
     const result = await prisma.$transaction(async (tx) => {
       const now = new Date();
       await endUserSessionsForRegisterPolicy(tx, req, register.companyId, identity.user.id, register.id, now);
-      const session = await createSession(tx, register.companyId, register.id, identity.user.id, req.posDevice.deviceId, now);
+      const created = await createSession(tx, register.companyId, register.id, identity.user.id, req.posDevice.deviceId, now);
+      const { session, tokens } = created;
       await auditEvent(tx, req, {
         companyId: register.companyId,
         registerId: register.id,
@@ -411,9 +413,8 @@ exports.pinLogin = async (req, res, next) => {
         metadata: { sessionId: session.id },
         deviceId: req.posDevice?.deviceId,
       });
-      const tokens = await tokenResponse(tx, session);
       return { ok: true, session, tokens };
-    });
+    }, { maxWait: 10000, timeout: 15000 });
     return res.status(200).json({
       success: true,
       data: {
@@ -822,8 +823,8 @@ exports.switchCashier = async (req, res, next) => {
       });
       if (ended.count !== 1) return { ok: false, error: responseError(409, 'POS_SESSION_CHANGED', 'POS session changed; refresh before switching cashier.') };
       await endUserSessionsForRegisterPolicy(tx, req, context.session.companyId, identity.user.id, context.session.registerId, now);
-      const session = await createSession(tx, context.session.companyId, context.session.registerId, identity.user.id, context.posDevice.deviceId, now);
-      const tokens = await tokenResponse(tx, session);
+      const created = await createSession(tx, context.session.companyId, context.session.registerId, identity.user.id, context.posDevice.deviceId, now);
+      const { session, tokens } = created;
       await auditEvent(tx, req, {
         companyId: context.session.companyId,
         registerId: context.session.registerId,
@@ -839,7 +840,7 @@ exports.switchCashier = async (req, res, next) => {
         metadata: { fromUserId: context.user.id, toUserId: identity.user.id, sessionId: session.id },
       });
       return { ok: true, session, tokens };
-    });
+    }, { maxWait: 10000, timeout: 15000 });
     if (!result.ok) return sendError(res, result.error);
     return res.json({
       success: true,

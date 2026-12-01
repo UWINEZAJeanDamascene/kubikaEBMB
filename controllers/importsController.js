@@ -35,6 +35,15 @@ function companyId(req) {
   return ImportService.getCompanyId(req);
 }
 
+function optionalBoolean(value, fieldName) {
+  if (value === undefined || value === null) return undefined;
+  if (value === true || value === 'true') return true;
+  if (value === false || value === 'false') return false;
+  const error = new Error(`${fieldName} must be a boolean.`);
+  error.statusCode = 400;
+  throw error;
+}
+
 function userId(req) {
   return req.user?._id || req.user?.id;
 }
@@ -122,6 +131,7 @@ exports.validate = async (req, res) => {
       file: req.file,
       companyId: companyId(req),
       expectedFiscalEntitlementVersion: req.body.fiscalEntitlementVersion,
+      expectedPharmacyConfigured: optionalBoolean(req.body.pharmacyConfigured, 'Pharmacy configuration'),
     });
     res.json({ success: true, data: validation });
   } catch (error) {
@@ -156,6 +166,7 @@ exports.process = async (req, res) => {
         rows: sourceRows,
         companyId: company,
         expectedFiscalEntitlementVersion: req.body.fiscalEntitlementVersion,
+        expectedPharmacyConfigured: optionalBoolean(req.body.pharmacyConfigured, 'Pharmacy configuration'),
         rowNumbers: rows.map((row) => row.rowNumber),
       });
       if (revalidated.errorRows > 0) {
@@ -170,6 +181,7 @@ exports.process = async (req, res) => {
       fiscalImportContext = {
         fiscalEbmEnabled: revalidated.fiscalEbmEnabled,
         fiscalEntitlementVersion: revalidated.fiscalEntitlementVersion,
+        pharmacyConfigured: revalidated.pharmacyConfigured,
       };
     }
 

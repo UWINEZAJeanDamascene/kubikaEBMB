@@ -503,6 +503,9 @@ function stockAuditLineToApi(row) {
     qtyVariance: row.qtyVariance,
     unitCost: row.unitCost,
     varianceValue: row.varianceValue,
+    batchNumber: row.batchNumber ?? null,
+    lotNumber: row.lotNumber ?? null,
+    expiryDate: row.expiryDate ?? null,
     journalEntry: row.journalEntryId ?? null,
     notes: row.notes ?? null,
     ...mapTimestamps(row),
@@ -565,11 +568,30 @@ const STOCK_AUDIT_INPUT = {
 };
 
 async function stockAuditTranslateCreate(data) {
+  const auditLines = Array.isArray(data.items) ? data.items : (Array.isArray(data.lines) ? data.lines : null);
   return {
     ...tenantCreateBase(data),
     ...pickMapped(data, STOCK_AUDIT_INPUT, {
       idFields: ['warehouseId', 'postedById', 'createdById', 'categoryId', 'journalEntryId', 'approvedById'],
     }),
+    ...(auditLines ? {
+      lines: {
+        create: auditLines.map((line) => ({
+          id: toIdString(line._id || line.id) || generateObjectId(),
+          productId: toIdString(line.productId || line.product),
+          qtySystem: String(line.qtySystem ?? '0'),
+          qtyCounted: line.qtyCounted == null ? null : String(line.qtyCounted),
+          qtyVariance: String(line.qtyVariance ?? '0'),
+          unitCost: String(line.unitCost ?? '0'),
+          varianceValue: String(line.varianceValue ?? '0'),
+          journalEntryId: toIdString(line.journalEntryId || line.journalEntry) || null,
+          batchNumber: line.batchNumber || null,
+          lotNumber: line.lotNumber || null,
+          expiryDate: line.expiryDate || null,
+          notes: line.notes || null,
+        })),
+      },
+    } : {}),
   };
 }
 
@@ -656,11 +678,13 @@ function stockBatchToApi(row) {
     qtyOnHand: decimalToNumber(row.qtyOnHand, 0),
     reservedQuantity: decimalToNumber(row.reservedQuantity, 0),
     unitCost: decimalToNumber(row.unitCost, 0),
+    pharmacyPriceCeiling: row.pharmacyPriceCeiling == null ? null : decimalToNumber(row.pharmacyPriceCeiling, 0),
     manufactureDate: row.manufactureDate ?? null,
     expiryDate: row.expiryDate ?? null,
     lotNumber: row.lotNumber ?? null,
     recallStatus: row.recallStatus || 'active',
     isQuarantined: row.isQuarantined,
+    quarantineReason: row.quarantineReason ?? null,
     notes: row.notes ?? null,
     ...mapTimestamps(row),
   };
@@ -675,11 +699,13 @@ const STOCK_BATCH_INPUT = {
   qtyReceived: 'qtyReceived',
   qtyOnHand: 'qtyOnHand',
   unitCost: 'unitCost',
+  pharmacyPriceCeiling: 'pharmacyPriceCeiling',
   manufactureDate: 'manufactureDate',
   expiryDate: 'expiryDate',
   lotNumber: 'lotNumber',
   recallStatus: 'recallStatus',
   isQuarantined: 'isQuarantined',
+  quarantineReason: 'quarantineReason',
   notes: 'notes',
 };
 

@@ -27,6 +27,27 @@ describe('Pharmacy insurance allocation and balances', () => {
     }));
   });
 
+  test('allocates a claim across formulary line caps while preserving the total', () => {
+    const allocations = allocateClaimLines([
+      { id: 'line-a', lineOrder: 1, lineTotal: '100.00', qty: '2' },
+      { id: 'line-b', lineOrder: 2, lineTotal: '50.00', qty: '1' },
+    ], 7500, 15000, [
+      { invoiceLineId: 'line-a', maxCoveredAmount: '60.00' },
+      { invoiceLineId: 'line-b', maxCoveredAmount: '15.00' },
+    ]);
+
+    expect(allocations.map((line) => line.claimAmount)).toEqual(['60.00', '15.00']);
+    expect(allocations.reduce((sum, line) => sum + moneyCents(line.claimAmount, 'claim'), 0)).toBe(7500);
+  });
+
+  test('rejects an insurer split above saved formulary line limits', () => {
+    expect(() => allocateClaimLines([
+      { id: 'line-a', lineOrder: 1, lineTotal: '100.00', qty: '1' },
+    ], 2000, 10000, [
+      { invoiceLineId: 'line-a', maxCoveredAmount: '50.00' },
+    ])).toThrow(expect.objectContaining({ code: 'PHARMACY_INSURANCE_FORMULARY_PRICE_LIMIT' }));
+  });
+
   test('calculates remaining approved receivable after settlements and refund adjustments', () => {
     expect(claimBalance({
       claimAmount: '80.00',

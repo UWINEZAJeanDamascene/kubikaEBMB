@@ -39,5 +39,15 @@ module.exports = buildTenantModel({
   translateCreate: stockAuditTranslateCreate,
   translateUpdate: stockAuditTranslateUpdate,
   include: buildInclude,
+  lineField: 'items',
+  instanceMethods: {
+    calculateSummary() {
+      const lines = Array.isArray(this.items) ? this.items : [];
+      this.totalItems = lines.length;
+      this.itemsCounted = lines.filter((line) => line.qtyCounted !== null && line.qtyCounted !== undefined && line.qtyCounted !== '').length;
+      this.itemsWithVariance = lines.filter((line) => Number(line.qtyVariance || 0) !== 0).length;
+      this.totalVarianceValue = lines.reduce((sum, line) => sum + Math.abs(Number(line.varianceValue || 0)), 0).toFixed(2);
+    },
+  },
   mutable: true,
 });

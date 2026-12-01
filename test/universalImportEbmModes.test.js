@@ -11,6 +11,11 @@ jest.mock('../models/ChartOfAccount', () => ({ find: jest.fn(), findOne: jest.fn
 jest.mock('../models/EBMCode', () => ({ find: jest.fn() }));
 jest.mock('../models/EBMItemClass', () => ({ find: jest.fn() }));
 jest.mock('../models/ImportLog', () => ({ updateOne: jest.fn() }));
+jest.mock('../lib/prisma', () => ({
+  prisma: {
+    posRegister: { findFirst: jest.fn() },
+  },
+}));
 
 const ExcelJS = require('exceljs');
 const moduleEntitlementService = require('../services/moduleEntitlementService');
@@ -23,6 +28,7 @@ const ChartOfAccount = require('../models/ChartOfAccount');
 const EBMCode = require('../models/EBMCode');
 const EBMItemClass = require('../models/EBMItemClass');
 const ImportLog = require('../models/ImportLog');
+const { prisma } = require('../lib/prisma');
 const { getEntityDefinition } = require('../services/importDefinitions');
 const ImportService = require('../services/universalImportService');
 
@@ -63,6 +69,7 @@ describe('Smart Import product EBM mode behavior', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     setProductContext();
+    prisma.posRegister.findFirst.mockResolvedValue(null);
   });
 
   it('omits RRA fields and code-list reads from the EBM-off template', async () => {
@@ -71,6 +78,7 @@ describe('Smart Import product EBM mode behavior', () => {
     const metadata = await ImportService.getImportEntityTypes('company-1');
     const productFields = metadata.data.find((entity) => entity.key === 'products').fields;
     expect(productFields.map((field) => field.key)).toContain('taxRate');
+    expect(productFields.some((field) => field.section.startsWith('Pharmacy'))).toBe(false);
     expect(productFields.map((field) => field.key)).not.toEqual(expect.arrayContaining([
       'taxTypeCode',
       'itemTypeCode',
@@ -93,6 +101,110 @@ describe('Smart Import product EBM mode behavior', () => {
     expect(workbook.getWorksheet('Instructions').getSheetValues().flat().join(' ')).toContain('EBM is off');
     expect(EBMCode.find).not.toHaveBeenCalled();
     expect(EBMItemClass.find).not.toHaveBeenCalled();
+  });
+
+  it('exposes medicine import fields and pack pricing only for an active Pharmacy till', async () => {
+    moduleEntitlementService.getEntitlement.mockResolvedValue({ status: 'off', version: 7 });
+
+    const retailMetadata = await ImportService.getImportEntityTypes('company-1');
+    const retailFields = retailMetadata.data.find((entity) => entity.key === 'products').fields;
+    expect(retailMetadata.pharmacyConfigured).toBe(false);
+    expect(retailFields.some((field) => field.key.startsWith('pharmacy'))).toBe(false);
+
+    prisma.posRegister.findFirst.mockResolvedValue({ id: 'pharmacy-register-1' });
+    const pharmacyMetadata = await ImportService.getImportEntityTypes('company-1');
+    const pharmacyFields = pharmacyMetadata.data.find((entity) => entity.key === 'products').fields;
+    expect(pharmacyMetadata.pharmacyConfigured).toBe(true);
+    expect(pharmacyFields.map((field) => field.key)).toEqual(expect.arrayContaining([
+      'pharmacyGenericName',
+      'pharmacyManufacturerName',
+      'pharmacyActiveIngredients',
+      'pharmacyAtcCode',
+      'pharmacyAtcName',
+      'pharmacySalesUnits',
+      'pharmacySalesUnitTiers',
+      'pharmacyCustomerGroupPrices',
+    ]));
+
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(Buffer.from(await ImportService.generateTemplate('products', 'company-1', 7)));
+    const fieldGuide = workbook.getWorksheet('Field Guide').getSheetValues().flat().join(' ');
+    expect(fieldGuide).toContain('Medicine Selling Units');
+    expect(fieldGuide).toContain('Medicine Customer Group Prices');
+    expect(fieldGuide).toContain('Active Ingredients');
+    expect(fieldGuide).toContain('ATC Code');
+  });
+
+  it('validates imported medicine pack and tier prices against base-unit precision', () => {
+    const valid = ImportService.__test__.parsePharmacySellingConfig({
+      pharmacySalesUnits: 'box|Box|24|2208',
+      pharmacySalesUnitTiers: 'box|3|2100|clinic',
+      pharmacyCustomerGroupPrices: 'box|clinic|2154',
+    }, 2);
+    expect(valid.errors).toEqual([]);
+    expect(valid.config).toEqual({
+      salesUnits: [{ code: 'box', label: 'Box', baseQuantity: 24, priceRwf: 2208 }],
+      salesUnitTiers: [{ salesUnitCode: 'box', minQuantity: 3, priceRwf: 2100, customerGroupTag: 'clinic' }],
+      customerGroupPrices: [{ salesUnitCode: 'box', customerGroupTag: 'clinic', priceRwf: 2154 }],
+    });
+    const payload = ImportService.__test__.productPayload('company-1', 'user-1', {
+      sku: 'MED-001',
+      name: 'Paracetamol',
+      unit: 'tablet',
+      sellingPrice: 92,
+      pharmacyGenericName: 'Paracetamol',
+      pharmacySellingConfig: valid.config,
+    }, { ebmEnabled: false });
+    expect(payload.customFields.pharmacy).toMatchObject(valid.config);
+
+    const invalid = ImportService.__test__.parsePharmacySellingConfig({
+      pharmacySalesUnits: 'box|Box|24|2200',
+    }, 2);
+    expect(invalid.errors).toHaveLength(1);
+    expect(invalid.errors[0].field).toBe('pharmacySalesUnits');
+
+    const missingPrice = ImportService.__test__.parsePharmacySellingConfig({
+      pharmacySalesUnits: 'box|Box|24|',
+    }, 2);
+    expect(missingPrice.errors).toHaveLength(1);
+  });
+
+  it('parses structured ingredients and preserves manufacturer and ATC metadata in product imports', () => {
+    const parsed = ImportService.__test__.parsePharmacyActiveIngredients(
+      'Amoxicillin|500 mg;Clavulanic acid|125 mg',
+      2,
+    );
+    expect(parsed).toEqual({
+      ingredients: [
+        { name: 'Amoxicillin', strength: '500 mg' },
+        { name: 'Clavulanic acid', strength: '125 mg' },
+      ],
+      errors: [],
+    });
+
+    const payload = ImportService.__test__.productPayload('company-1', 'user-1', {
+      sku: 'COAMOX-625',
+      name: 'Co-Amoxiclav 625 mg',
+      unit: 'tablet',
+      sellingPrice: 1000,
+      pharmacyGenericName: 'Amoxicillin / clavulanic acid',
+      pharmacyManufacturerName: 'Example Labs',
+      pharmacyActiveIngredientsParsed: parsed.ingredients,
+      pharmacyAtcCode: 'j01cr02',
+      pharmacyAtcName: 'Amoxicillin and beta-lactamase inhibitor',
+    }, { ebmEnabled: false });
+
+    expect(payload.customFields.pharmacy).toMatchObject({
+      manufacturerName: 'Example Labs',
+      activeIngredients: parsed.ingredients,
+      atcCode: 'J01CR02',
+      atcName: 'Amoxicillin and beta-lactamase inhibitor',
+      atcLevel: 'Chemical substance',
+    });
+    expect(payload.customFields.pharmacy.searchText).toContain('amoxicillin');
+    expect(payload.customFields.pharmacy.searchText).toContain('example labs');
+    expect(ImportService.__test__.parsePharmacyActiveIngredients('Amoxicillin|500 mg;Bad entry', 4).errors)
+      .toHaveLength(1);
   });
 
   it('includes synchronized RRA fields and code-list reads in the EBM-on template', async () => {
@@ -292,6 +404,7 @@ describe('Smart Import product EBM mode behavior', () => {
       rows: [],
       fiscalEbmEnabled: true,
       fiscalEntitlementVersion: 7,
+      pharmacyConfigured: false,
     })).rejects.toMatchObject({ code: 'IMPORT_EBM_ENTITLEMENT_CHANGED', statusCode: 409 });
     expect(ImportLog.updateOne).not.toHaveBeenCalled();
   });

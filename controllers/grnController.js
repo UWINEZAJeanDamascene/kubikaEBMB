@@ -33,6 +33,13 @@ const {
   toBaseQuantity,
   toBaseUnitCost,
 } = require("../utils/purchaseUnitRules");
+const { isExpiredOn, isValidExpiryDate } = require('../services/pharmacyBatchSafetyService');
+
+function productTrackingType(product) {
+  if (product?.trackingType === 'serial' || product?.trackSerialNumbers) return 'serial';
+  if (product?.trackingType === 'batch' || product?.trackBatch) return 'batch';
+  return 'none';
+}
 
 function resolveRefId(value) {
   return toIdString(value);
@@ -607,8 +614,15 @@ exports.confirmGRN = async (req, res, next) => {
         );
       }
 
-      const trackingType = product.trackingType || "none";
+      const trackingType = productTrackingType(product);
       const baseQuantity = baseQuantities.get(line);
+      const isPharmacyMedicine = Boolean(product.customFields?.pharmacy);
+
+      if (isPharmacyMedicine && trackingType !== 'batch') {
+        throw Object.assign(new Error(`${product.name} must use batch tracking before Pharmacy stock can be received.`), {
+          status: 409, code: 'PHARMACY_BATCH_TRACKING_REQUIRED',
+        });
+      }
 
       // Batch tracking: require batchNo
       if (trackingType === "batch") {
@@ -619,6 +633,16 @@ exports.confirmGRN = async (req, res, next) => {
             ),
             { status: 400 },
           );
+        }
+        if (isPharmacyMedicine && !isValidExpiryDate(line.expiryDate)) {
+          throw Object.assign(new Error(`A valid expiry date is required for Pharmacy batch ${line.batchNo}.`), {
+            status: 422, code: 'PHARMACY_BATCH_EXPIRY_REQUIRED',
+          });
+        }
+        if (isPharmacyMedicine && isExpiredOn(line.expiryDate)) {
+          throw Object.assign(new Error(`Expired Pharmacy batch ${line.batchNo} cannot be received into saleable stock.`), {
+            status: 422, code: 'PHARMACY_BATCH_ALREADY_EXPIRED',
+          });
         }
         if (line.manufactureDate && line.expiryDate) {
           const manufacture = new Date(line.manufactureDate);
@@ -681,7 +705,7 @@ exports.confirmGRN = async (req, res, next) => {
     // Second pass: Process stock
     for (const line of grn.lines) {
       const product = getLineProduct(grnLineProducts, line);
-      const trackingType = product.trackingType || "none";
+      const trackingType = productTrackingType(product);
       const baseQuantity = baseQuantities.get(line);
       const baseUnitCost = toBaseUnitCost(
         line.landedUnitCost,
@@ -714,6 +738,13 @@ exports.confirmGRN = async (req, res, next) => {
         );
 
         if (stockBatch) {
+          if (product.customFields?.pharmacy && isValidExpiryDate(line.expiryDate)
+            && isValidExpiryDate(stockBatch.expiryDate)
+            && new Date(stockBatch.expiryDate).toISOString().slice(0, 10) !== new Date(line.expiryDate).toISOString().slice(0, 10)) {
+            throw Object.assign(new Error(`Pharmacy batch ${line.batchNo} already has a different expiry date. Verify the manufacturer lot before receiving more stock.`), {
+              status: 409, code: 'PHARMACY_BATCH_EXPIRY_MISMATCH',
+            });
+          }
           // Update existing batch
           const oldQty = Number(stockBatch.qtyOnHand) || 0;
           const receivedQty = baseQuantity;
@@ -1392,10 +1423,10 @@ exports.getGRN = async (req, res, next) => {
         path: "purchaseOrder",
         populate: {
           path: "lines.product",
-          select: "name sku",
+          select: "name sku customFields.pharmacy",
         },
       })
-      .populate("lines.product", "name sku trackingType")
+      .populate("lines.product", "name sku trackingType customFields.pharmacy")
       .populate("supplier", "name code contact")
       .populate("warehouse", "name code")
       .populate("createdBy", "name email")

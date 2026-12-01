@@ -9,6 +9,7 @@ const { findClaimedRegister, registerClaimRequiredError } = require('../services
 const StockLevel = require('../models/StockLevel');
 const StockSerialNumber = require('../models/StockSerialNumber');
 const StockBatch = require('../models/StockBatch');
+const { isExpiredOn, matchesFefoAllocation } = require('../services/pharmacyBatchSafetyService');
 
 function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -30,6 +31,10 @@ const { dbClient } = require('../lib/prisma');
 const { consumeApproval: consumePosManagerApproval } = require('./posManagerApprovalController');
 const { writePosAuditLog, requestIp } = require('../services/posAuditService');
 const { validateAndRecordPharmacyCheckout } = require('../services/posPharmacyCheckoutService');
+const { recordInvoiceBatchAllocations } = require('../services/invoiceBatchAllocationService');
+const { assertColdChainSaleable } = require('../services/pharmacyColdChainService');
+const { assertBatchPricesWithinCeiling, assertProductPriceWithinCeiling } = require('../services/pharmacyPriceControlService');
+const { getEffectiveBranchProfile } = require('../services/pharmacyBranchProfileService');
 const {
   reservePharmacyPendingSale,
   lockPharmacyPendingSaleReservation,
@@ -44,6 +49,12 @@ const { reserveOfflineActionUsage } = require('../services/posOfflineActionUsage
 const { getWarehousePriceListPrices, effectivePrice } = require('../services/priceListService');
 const { getWarehouseTransferVisibility } = require('../services/posTransferVisibilityService');
 const { normalizeWholesaleConfig, resolveWholesaleLine } = require('../utils/posWholesalePricing');
+const {
+  buildPharmacyReorderWarnings,
+  normalizePharmacySellingConfig,
+  resolvePharmacyOfflineSellingUnit,
+  resolvePharmacySellingUnit,
+} = require('../utils/pharmacySellingUnitPricing');
 const notificationDeliveryService = require('../services/notificationDeliveryService');
 const posPaymentService = require('../services/posPaymentService');
 const {
@@ -272,6 +283,7 @@ exports.createDirectSale = async (req, res, next) => {
     const requestedRegisterId = String(req.body.registerId || '');
     const claimedRegister = await findClaimedRegister(companyId, requestedRegisterId, req.body.deviceId);
     if (!claimedRegister) throw registerClaimRequiredError();
+    const isPharmacyTill = String(claimedRegister.systemTillType || '').trim().toLowerCase() === 'pharmacy';
     if (claimedRegister.trainingMode) {
       return res.status(409).json({ success: false, code: 'POS_REGISTER_TRAINING_MODE', message: 'This register is in training mode. No real sale can be recorded until a manager turns training mode off.' });
     }
@@ -575,6 +587,13 @@ exports.createDirectSale = async (req, res, next) => {
         message: 'Warehouse not found'
       });
     }
+    if (isPharmacyTill && claimedRegister.branchId && String(warehouseId) !== String(claimedRegister.branchId)) {
+      return res.status(403).json({
+        success: false,
+        code: 'PHARMACY_BRANCH_WAREHOUSE_MISMATCH',
+        message: 'This Pharmacy register can only sell stock from its assigned branch.',
+      });
+    }
 
     // Resolve or create client
     let client = null;
@@ -610,7 +629,11 @@ exports.createDirectSale = async (req, res, next) => {
       const product = productsMap.get(String(item.productId));
       if (!product) continue;
       const code = String(item.salesUnitCode || '').trim().toLowerCase();
-      const configuredUnit = code ? normalizeWholesaleConfig(product).units.find((unit) => unit.code === code) : null;
+      const configuredUnit = code
+        ? (isPharmacyTill
+          ? normalizePharmacySellingConfig(product).units
+          : normalizeWholesaleConfig(product).units).find((unit) => unit.code === code)
+        : null;
       if (code && !configuredUnit) {
         return res.status(409).json({ success: false, code: 'POS_WHOLESALE_UNIT_CHANGED', message: `${product.name} selling unit is no longer configured. Refresh the till and retry.` });
       }
@@ -720,13 +743,17 @@ exports.createDirectSale = async (req, res, next) => {
       roleAssignments.map((assignment) => assignment.roleId),
       claimedRegister.discountLabel || null,
     );
+    const pharmacyBranchProfile = isPharmacyTill && claimedRegister.branchId
+      ? await getEffectiveBranchProfile(dbClient(), String(companyId), String(claimedRegister.branchId))
+      : null;
+    const profilePriceListId = !offlineContext ? pharmacyBranchProfile?.priceListId || null : null;
     const priceListPricing = await getWarehousePriceListPrices(
       companyId,
       warehouseId,
       productIds,
       offlineContext ? offlineContext.saleCreatedAt : new Date(),
-      offlineContext?.snapshotData.priceListId || null,
-      Boolean(offlineContext),
+      offlineContext?.snapshotData.priceListId || profilePriceListId,
+      Boolean(offlineContext || profilePriceListId),
     );
     let allowNegativeStock = Boolean(offlineContext?.snapshotData.negativeStockAllowed);
     if (!offlineContext) {
@@ -770,7 +797,15 @@ exports.createDirectSale = async (req, res, next) => {
           : product ? effectivePrice(String(product._id), product.sellingPrice, priceListPricing.priceByProduct) : NaN;
         const wholesaleLine = offlineContext || !product
           ? { salesUnitPrice: basePrice }
-          : resolveWholesaleLine({ product, quantity, salesUnitCode: item.salesUnitCode, basePrice, totalBaseQuantity: wholesaleBaseQuantityByProduct.get(String(product._id)) || quantity });
+          : isPharmacyTill
+            ? resolvePharmacySellingUnit({
+              product,
+              quantity,
+              salesUnitCode: item.salesUnitCode,
+              basePrice,
+              customerGroupTag: client?.groupTag,
+            })
+            : resolveWholesaleLine({ product, quantity, salesUnitCode: item.salesUnitCode, basePrice, totalBaseQuantity: wholesaleBaseQuantityByProduct.get(String(product._id)) || quantity });
         const expectedPrice = Number(wholesaleLine.salesUnitPrice);
         const requestedPrice = item.unitPrice == null ? expectedPrice : Number(item.unitPrice);
         if (!product || wholesaleLine.error || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(basePrice)
@@ -902,6 +937,24 @@ exports.createDirectSale = async (req, res, next) => {
         continue;
       }
 
+      if (product.customFields?.pharmacy?.coldChain === true) {
+        if (offlineContext) {
+          return res.status(409).json({
+            success: false,
+            code: 'PHARMACY_COLD_CHAIN_OFFLINE_BLOCKED',
+            message: `${product.name} needs a current storage temperature check and cannot be sold offline.`,
+          });
+        }
+        try {
+          await assertColdChainSaleable(dbClient(), { companyId, warehouseId, product });
+        } catch (error) {
+          if (error?.statusCode && error?.code) {
+            return res.status(error.statusCode).json({ success: false, code: error.code, message: error.message });
+          }
+          throw error;
+        }
+      }
+
       const restaurantLine = req.posRestaurantCheckout?.lines?.[itemIndex];
       const isSavedRestaurantPromotion = Boolean(restaurantLine?.promotionSnapshot);
       if (req.posRestaurantCheckout && (
@@ -927,21 +980,48 @@ exports.createDirectSale = async (req, res, next) => {
       }
       const saleQuantity = Number(item.quantity);
       const productPrice = effectivePrice(String(product._id), product.sellingPrice, priceListPricing.priceByProduct);
+      const pharmacySellingLine = !offlineContext && !restaurantLine && isPharmacyTill
+        ? resolvePharmacySellingUnit({
+          product,
+          quantity: saleQuantity,
+          salesUnitCode: item.salesUnitCode,
+          basePrice: productPrice,
+          customerGroupTag: client?.groupTag,
+        })
+        : null;
+      const offlinePharmacySellingLine = offlineContext && !restaurantLine && isPharmacyTill
+        && snapshotProduct?.pharmacyMedicine
+        && String(offlineContext.snapshotData?.offlinePolicy?.tillType || '').toLowerCase() === 'pharmacy'
+        ? resolvePharmacyOfflineSellingUnit({
+          snapshotProduct,
+          quantity: saleQuantity,
+          salesUnitCode: item.salesUnitCode || 'base',
+        })
+        : null;
+      if (offlineContext && isPharmacyTill && !snapshotProduct?.pharmacyMedicine) {
+        return res.status(409).json({
+          success: false,
+          code: 'PHARMACY_PRODUCT_SETUP_REQUIRED',
+          message: 'Set up Pharmacy medicine details for this item before adding it to the Pharmacy till.',
+        });
+      }
       const wholesaleLine = offlineContext || restaurantLine
-        ? { multiplier: 1, baseQuantity: saleQuantity, unitPrice: productPrice, salesUnitPrice: productPrice, unitLabel: product.unit }
-        : resolveWholesaleLine({
+        ? offlinePharmacySellingLine || { multiplier: 1, baseQuantity: saleQuantity, unitPrice: productPrice, salesUnitPrice: productPrice, unitLabel: product.unit }
+        : pharmacySellingLine || resolveWholesaleLine({
           product, quantity: saleQuantity, salesUnitCode: item.salesUnitCode, basePrice: productPrice,
           totalBaseQuantity: wholesaleBaseQuantityByProduct.get(String(product._id)) || saleQuantity,
         });
-      if (wholesaleLine.error || (offlineContext && item.salesUnitCode)) {
+      if (wholesaleLine.error || (offlineContext && item.salesUnitCode && !offlinePharmacySellingLine)) {
         return res.status(offlineContext ? 403 : 409).json({
           success: false,
-          code: offlineContext ? 'POS_OFFLINE_WHOLESALE_UNSUPPORTED' : 'POS_WHOLESALE_UNIT_CHANGED',
-          message: offlineContext ? 'Wholesale packs and quantity-break pricing require the till to be online.' : wholesaleLine.error,
+          code: offlineContext ? 'POS_OFFLINE_PHARMACY_UNIT_UNSUPPORTED' : isPharmacyTill ? 'PHARMACY_SELLING_UNIT_CHANGED' : 'POS_WHOLESALE_UNIT_CHANGED',
+          message: offlineContext ? (wholesaleLine.error || 'This offline selling unit is not allowed by the signed Pharmacy catalog.') : wholesaleLine.error,
         });
       }
       const quantity = Number(wholesaleLine.baseQuantity);
-      const expectedSalesPrice = offlineContext ? productPrice : Number(wholesaleLine.salesUnitPrice);
+      const expectedSalesPrice = offlineContext && !offlinePharmacySellingLine
+        ? productPrice
+        : Number(wholesaleLine.salesUnitPrice);
       if (offlineContext && Math.abs(Number(snapshotProduct.price) - productPrice) > 0.000001) {
         return res.status(403).json({ success: false, code: 'POS_OFFLINE_PRICE_SNAPSHOT_MISMATCH', message: `${snapshotProduct.name} price no longer matches the signed offline catalog.` });
       }
@@ -1034,6 +1114,8 @@ exports.createDirectSale = async (req, res, next) => {
       if (hasPriceOverride && !isOpenPriceItem) requiresManagerApproval = true;
       
       const isStockable = offlineContext ? snapshotProduct.isStockable !== false : product.isStockable !== false;
+      const isPharmacyMedicine = Boolean(product.customFields?.pharmacy || snapshotProduct?.pharmacyMedicine);
+      const enforcePharmacyFefo = isPharmacyTill || isPharmacyMedicine;
       const serialNumbers = Array.isArray(item.serialNumbers)
         ? item.serialNumbers.map((serial) => String(serial).trim().toUpperCase()).filter(Boolean)
         : [];
@@ -1044,9 +1126,36 @@ exports.createDirectSale = async (req, res, next) => {
         : product.trackingType === 'batch' || product.trackBatch
           ? 'batch'
           : (product.trackingType || 'none');
+      if (enforcePharmacyFefo && isStockable && productTrackingType !== 'batch') {
+        return res.status(409).json({
+          success: false,
+          code: 'PHARMACY_BATCH_TRACKING_REQUIRED',
+          message: `${product.name} must be configured for batch tracking before it can be sold on a Pharmacy register.`,
+        });
+      }
       let batchAllocations = [];
       let batchSnapshot = Array.isArray(snapshotProduct?.batches) ? snapshotProduct.batches : null;
       let reconstructedLegacyBatchAllocation = false;
+      if (!offlineContext && enforcePharmacyFefo && productTrackingType === 'batch') {
+        if (item.batchAllocations != null && !Array.isArray(item.batchAllocations)) {
+          return res.status(400).json({
+            success: false,
+            code: 'POS_BATCH_ALLOCATION_INVALID',
+            message: `Batch allocations for ${product.name} must be a list.`,
+          });
+        }
+        if ((item.batchAllocations || []).length > 100) {
+          return res.status(400).json({
+            success: false,
+            code: 'POS_BATCH_ALLOCATION_INVALID',
+            message: `Too many batch allocations were provided for ${product.name}.`,
+          });
+        }
+        batchAllocations = (item.batchAllocations || []).map((allocation) => ({
+          batchId: String(allocation?.batchId || '').trim(),
+          quantity: Number(allocation?.quantity),
+        }));
+      }
       if (offlineContext && productTrackingType === 'batch') {
         if (!batchSnapshot) {
           const currentBatches = await dbClient().stockBatch.findMany({
@@ -1095,10 +1204,10 @@ exports.createDirectSale = async (req, res, next) => {
         }
         const snapshotBatchesById = new Map(batchSnapshot.map((batch) => [String(batch.id), batch]));
         let requestedAllocations = Array.isArray(item.batchAllocations) ? item.batchAllocations : [];
+        const usedByCart = offlineBatchUsageByProduct.get(String(product._id)) || new Map();
         if (!requestedAllocations.length) {
           let remaining = quantity;
           requestedAllocations = [];
-          const usedByCart = offlineBatchUsageByProduct.get(String(product._id)) || new Map();
           for (const batch of batchSnapshot) {
             const availableQuantity = Math.max(
               0,
@@ -1118,6 +1227,20 @@ exports.createDirectSale = async (req, res, next) => {
             });
           }
         }
+        if (enforcePharmacyFefo) {
+          const remainingSnapshotBatches = batchSnapshot.map((batch) => ({
+            ...batch,
+            availableQuantity: Math.max(0,
+              (Number(batch.availableQuantity) || 0) - (Number(usedByCart.get(String(batch.id))) || 0)),
+          }));
+          if (!matchesFefoAllocation(remainingSnapshotBatches, requestedAllocations, quantity, offlineContext.saleCreatedAt)) {
+            return res.status(403).json({
+              success: false,
+              code: 'POS_OFFLINE_PHARMACY_FEFO_REQUIRED',
+              message: `The signed batch allocation for ${product.name} does not follow first-expiry-first-out. Review the cart while online and retry.`,
+            });
+          }
+        }
         const seenBatchIds = new Set();
         let allocatedQuantity = 0;
         for (const allocation of requestedAllocations) {
@@ -1132,8 +1255,7 @@ exports.createDirectSale = async (req, res, next) => {
               message: `A batch allocation for ${product.name} is missing, duplicated, or was not in the signed offline snapshot.`,
             });
           }
-          const expiryTime = snapshotBatch.expiryDate ? new Date(snapshotBatch.expiryDate).getTime() : null;
-          if (expiryTime != null && expiryTime < offlineContext.saleCreatedAt.getTime()) {
+          if (snapshotBatch.expiryDate && isExpiredOn(snapshotBatch.expiryDate, offlineContext.saleCreatedAt)) {
             return res.status(403).json({
               success: false,
               code: 'POS_OFFLINE_BATCH_EXPIRED',
@@ -1224,6 +1346,13 @@ exports.createDirectSale = async (req, res, next) => {
         : restaurantLine ? String(restaurantLine.taxCode) : (product.taxCode || (taxRate > 0 ? 'B' : 'A'));
       if (offlineContext && Number(item.taxRate) !== taxRate) offlineTaxPayloadMismatch = true;
       const baseUnitPrice = requestedUnitPrice / Number(wholesaleLine.multiplier || 1);
+      if (isPharmacyTill && product.customFields?.pharmacy) {
+        try {
+          assertProductPriceWithinCeiling(product, baseUnitPrice);
+        } catch (error) {
+          return res.status(error.statusCode || 409).json({ success: false, code: error.code, message: error.message });
+        }
+      }
       const { subtotal, discountAmount, netAmount, taxAmount, lineTotal } = calculatePosLineAmounts({
         quantity, unitPrice: baseUnitPrice, discountPct, taxRate,
       });
@@ -1243,7 +1372,9 @@ exports.createDirectSale = async (req, res, next) => {
         description: restaurantLine
           ? String(restaurantLine.description)
           : offlineContext
-          ? snapshotProduct.name
+          ? offlinePharmacySellingLine && Number(offlinePharmacySellingLine.multiplier || 1) > 1
+            ? `${snapshotProduct.name} · ${saleQuantity} ${offlinePharmacySellingLine.unitLabel} (${quantity} ${snapshotProduct.unit || 'unit'})`
+            : snapshotProduct.name
           : item.openPrice === true
             ? String(item.description).normalize('NFKC').trim()
             : Number(wholesaleLine.multiplier || 1) > 1
@@ -1265,6 +1396,19 @@ exports.createDirectSale = async (req, res, next) => {
         serviceChargeExempt: restaurantLine?.serviceChargeExempt === true,
         warehouse: warehouseId,
         serialNumbers,
+        ...(pharmacySellingLine || offlinePharmacySellingLine ? {
+          pharmacySalesUnitSnapshot: {
+            salesUnitCode: (pharmacySellingLine || offlinePharmacySellingLine).salesUnitCode,
+            salesUnitLabel: (pharmacySellingLine || offlinePharmacySellingLine).unitLabel,
+            baseUnitsPerSale: (pharmacySellingLine || offlinePharmacySellingLine).multiplier,
+            quantityInSalesUnit: saleQuantity,
+            salesUnitPriceRwf: expectedSalesPrice,
+            customerGroupTag: (pharmacySellingLine || offlinePharmacySellingLine).customerGroupTag,
+            priceTier: (pharmacySellingLine || offlinePharmacySellingLine).tier,
+            lineSubtotalRwf: subtotal,
+            lineTotalRwf: lineTotal,
+          },
+        } : {}),
       });
 
       if (isStockable && !restaurantUsesRecipeStock) {
@@ -1277,10 +1421,12 @@ exports.createDirectSale = async (req, res, next) => {
             productName: product.name,
             lineOrder: invoiceLines.length - 1,
             unitCost: offlineContext ? Number(snapshotProduct.averageCost) || 0 : Number(product.averageCost) || 0,
+            unitPrice: baseUnitPrice,
             serialNumbers,
             batchAllocations,
             batchSnapshot: batchSnapshot || [],
             reconstructedLegacyBatchAllocation,
+            enforcePharmacyFefo,
           },
           offlineAvailableStock: offlineContext ? Number(snapshotProduct.availableStock) || 0 : undefined,
         });
@@ -2107,6 +2253,7 @@ exports.createDirectSale = async (req, res, next) => {
         req,
         companyId: String(companyId),
         register: claimedRegister,
+        warehouseId: String(warehouseId || ''),
         items: req.body.items,
         invoiceId: String(invoice._id),
         pending: isV2Pending,
@@ -2380,6 +2527,9 @@ exports.createDirectSale = async (req, res, next) => {
 
       for (const stockUpdate of stockUpdates) {
         const { product, quantity, warehouseId: selectedWarehouseId, lineData } = stockUpdate;
+        if (product.customFields?.pharmacy?.coldChain === true) {
+          await assertColdChainSaleable(postingClient, { companyId, warehouseId: selectedWarehouseId, product });
+        }
         const stockLevel = stockLevelByProduct.get(String(product._id));
         const reserved = Number(stockLevel?.qty_reserved || 0);
         const quarantined = quarantinedByProduct.get(String(product._id)) || 0;
@@ -2511,11 +2661,28 @@ exports.createDirectSale = async (req, res, next) => {
               lineData.batchSnapshot || offlineContext.snapshotData.products[String(product._id)]?.batches || [],
               offlineContext.saleCreatedAt,
               session,
+              { enforcePharmacyFefo: lineData.enforcePharmacyFefo },
             )
             : await consumeTrackedBatches(
-              companyId, product._id, selectedWarehouseId, quantity, session,
+              companyId,
+              product._id,
+              selectedWarehouseId,
+              quantity,
+              session,
+              lineData.enforcePharmacyFefo ? lineData.batchAllocations : [],
+              { enforcePharmacyFefo: lineData.enforcePharmacyFefo },
             );
           batchAllocations = batchConsumption.allocations;
+          if (isPharmacyTill && product.customFields?.pharmacy) {
+            await assertBatchPricesWithinCeiling(postingClient, {
+              companyId: String(companyId),
+              productId: String(product._id),
+              warehouseId: String(selectedWarehouseId),
+              allocations: batchAllocations,
+              unitPrice: Number(lineData.unitPrice),
+              productName: product.name,
+            });
+          }
           unitCost = quantity > 0 ? batchConsumption.totalCost / quantity : 0;
           cogsAmount = batchConsumption.totalCost;
           if (offlineContext && batchConsumption.shortfall > 0) {
@@ -2609,6 +2776,23 @@ exports.createDirectSale = async (req, res, next) => {
         });
         if (invoiceLineCostUpdate.count !== 1) {
           throw new Error(`Could not save the inventory cost for ${product.name} on invoice ${invoice.referenceNo}.`);
+        }
+        if (trackingType === 'batch') {
+          const traceAllocations = batchAllocations.map((allocation) => ({
+            ...allocation,
+            quantity: offlineContext ? Number(allocation.consumedQuantity || 0) : Number(allocation.quantity),
+          })).filter((allocation) => allocation.quantity > 0);
+          if (traceAllocations.length) {
+            await recordInvoiceBatchAllocations(postingClient, {
+              companyId: String(companyId),
+              invoiceId: String(invoice._id),
+              invoiceLineId: String(invoiceLine.id || invoiceLine._id),
+              productId: String(product._id),
+              warehouseId: String(selectedWarehouseId),
+              expectedQuantity: traceAllocations.reduce((total, allocation) => total + allocation.quantity, 0),
+              allocations: traceAllocations,
+            });
+          }
         }
 
         totalCOGS += cogsAmount;
@@ -3170,11 +3354,25 @@ exports.createDirectSale = async (req, res, next) => {
       console.error('[Direct Sale Large Order Alert] Failed:', alertError.message || alertError);
     }
 
+    let reorderWarnings = [];
+    if (isPharmacyTill && !offlineContext) {
+      try {
+        const committedProducts = await Product.find({
+          _id: { $in: productIds },
+          company: companyId,
+        }).select('name currentStock reorderPoint lowStockThreshold unit').lean();
+        reorderWarnings = buildPharmacyReorderWarnings(committedProducts);
+      } catch (reorderError) {
+        console.error('[createDirectSale] Failed to check Pharmacy reorder thresholds after committed sale:', reorderError.message || reorderError);
+      }
+    }
+
     res.status(201).json({
       success: true,
       message: 'Direct sale completed successfully',
       data: invoice,
       changeDue,
+      ...(reorderWarnings.length ? { reorderWarnings } : {}),
       ...(offlineContext ? { offlineConflictCount: offlineConflicts.length } : {}),
     });
 
@@ -3298,6 +3496,10 @@ exports.createDirectSale = async (req, res, next) => {
       'POS_PENDING_SALE_LINES_CHANGED',
       'POS_SALE_NOT_PENDING',
       'POS_IDEMPOTENCY_FINALIZE_FAILED',
+      'POS_BATCH_ALLOCATION_INVALID',
+      'POS_BATCH_ALLOCATION_UNAVAILABLE',
+      'POS_PHARMACY_BATCH_RESERVATION_INVALID',
+      'POS_PHARMACY_RESERVED_BATCH_INVALID',
     ].includes(error?.code)) {
       return res.status(409).json({ success: false, code: error.code, message: error.message });
     }
@@ -3442,6 +3644,13 @@ exports.getPosProducts = async (req, res, next) => {
         { barcode: { $regex: `^${term}`, $options: 'i' } },
         { sku: { $regex: `^${term}`, $options: 'i' } },
         { name: { $regex: `^${term}`, $options: 'i' } },
+        { 'customFields.pharmacy.searchText': { $regex: term, $options: 'i' } },
+        { 'customFields.pharmacy.genericName': { $regex: term, $options: 'i' } },
+        { 'customFields.pharmacy.brandName': { $regex: term, $options: 'i' } },
+        { 'customFields.pharmacy.manufacturerName': { $regex: term, $options: 'i' } },
+        { 'customFields.pharmacy.strength': { $regex: term, $options: 'i' } },
+        { 'customFields.pharmacy.atcCode': { $regex: term, $options: 'i' } },
+        { 'customFields.pharmacy.atcName': { $regex: term, $options: 'i' } },
       ];
       if (alternateBarcodeMatches.length) {
         searchTerms.push({ _id: { $in: alternateBarcodeMatches.map((product) => product.id) } });
@@ -3495,6 +3704,9 @@ exports.getPosProducts = async (req, res, next) => {
       : [];
     const categoryById = new Map(categoryRows.map((category) => [String(category.id).trim(), category]));
 
+    const pharmacyBranchProfile = req.query.pharmacyOnly === 'true' && req.posAuthContext?.register?.branchId
+      ? await getEffectiveBranchProfile(dbClient(), String(companyId), String(req.posAuthContext.register.branchId))
+      : null;
     const [warehouseStockLevels, priceListPricing, transferVisibility, quarantinedRows, availabilityWarehouses] = await Promise.all([
       warehouseId && products.length
       ? StockLevel.find({
@@ -3503,7 +3715,7 @@ exports.getPosProducts = async (req, res, next) => {
           product_id: { $in: products.map((product) => product._id) },
         }).lean()
       : [],
-      getWarehousePriceListPrices(companyId, warehouseId, products.map((product) => product._id)),
+      getWarehousePriceListPrices(companyId, warehouseId, products.map((product) => product._id), new Date(), pharmacyBranchProfile?.priceListId || null, Boolean(pharmacyBranchProfile?.priceListId)),
       getWarehouseTransferVisibility(companyId, warehouseId, products.map((product) => product._id)),
       products.length
         ? dbClient().stockBatch.groupBy({
@@ -3564,11 +3776,26 @@ exports.getPosProducts = async (req, res, next) => {
       const pharmacy = pharmacyFields && ['OTC', 'PRESCRIPTION', 'RESTRICTED'].includes(pharmacyStatus)
         ? {
           genericName: String(pharmacyFields.genericName || '').trim().slice(0, 180),
+          brandName: String(pharmacyFields.brandName || '').trim().slice(0, 180),
+          manufacturerName: String(pharmacyFields.manufacturerName || '').trim().slice(0, 180),
+          activeIngredients: Array.isArray(pharmacyFields.activeIngredients)
+            ? pharmacyFields.activeIngredients.slice(0, 20).map((ingredient) => ({
+              name: String(ingredient?.name || '').trim().slice(0, 160),
+              strength: String(ingredient?.strength || '').trim().slice(0, 80),
+            })).filter((ingredient) => ingredient.name && ingredient.strength)
+            : [],
+          atcCode: String(pharmacyFields.atcCode || '').trim().toUpperCase().slice(0, 12),
+          atcName: String(pharmacyFields.atcName || '').trim().slice(0, 180),
+          atcLevel: String(pharmacyFields.atcLevel || '').trim().slice(0, 48) || null,
           strength: String(pharmacyFields.strength || '').trim().slice(0, 80),
           dosageForm: String(pharmacyFields.dosageForm || '').trim().slice(0, 48),
           prescriptionStatus: pharmacyStatus,
           controlled: pharmacyFields.restrictedStatus === true || pharmacyStatus === 'RESTRICTED',
         }
+        : null;
+      const sellingPrice = effectivePrice(String(p._id), toNumber(p.sellingPrice), priceListPricing.priceByProduct);
+      const pharmacySellingUnits = req.query.pharmacyOnly === 'true'
+        ? normalizePharmacySellingConfig(p, sellingPrice).units
         : null;
       return {
         _id: p._id,
@@ -3578,7 +3805,7 @@ exports.getPosProducts = async (req, res, next) => {
         alternateBarcodes: Array.isArray(p.alternateBarcodes) ? p.alternateBarcodes : [],
         imageUrl: p.imageUrl || null,
         imageUrls: Array.isArray(p.imageUrls) ? p.imageUrls : [],
-        sellingPrice: effectivePrice(String(p._id), toNumber(p.sellingPrice), priceListPricing.priceByProduct),
+        sellingPrice,
         standardSellingPrice: toNumber(p.sellingPrice),
         unit: p.unit,
         taxRate: resolveProductTaxRate(p),
@@ -3614,7 +3841,9 @@ exports.getPosProducts = async (req, res, next) => {
         trackingType: p.trackingType === 'serial' || p.trackSerialNumbers
           ? 'serial'
           : p.trackingType === 'batch' || p.trackBatch ? 'batch' : (p.trackingType || 'none'),
-        pharmacy,
+        pharmacy: pharmacy && pharmacySellingUnits
+          ? { ...pharmacy, sellingUnits: pharmacySellingUnits }
+          : pharmacy,
       };
     });
 

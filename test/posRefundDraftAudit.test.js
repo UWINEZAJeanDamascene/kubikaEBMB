@@ -1,7 +1,14 @@
 'use strict';
 
+const mockFindPharmacyRegister = jest.fn();
+
 jest.mock('../models/CreditNote', () => ({ create: jest.fn() }));
 jest.mock('../models/Invoice', () => ({ findOne: jest.fn() }));
+jest.mock('../lib/prisma', () => ({
+  dbClient: jest.fn(() => ({
+    posRegister: { findFirst: mockFindPharmacyRegister },
+  })),
+}));
 jest.mock('../utils/creditNoteLineNormalization', () => ({
   normalizeCreditNoteLines: jest.fn(() => [{ lineSubtotal: 100, lineTax: 0, lineTotal: 100, quantity: 1 }]),
   requiresReturnedBatch: jest.fn(),
@@ -52,6 +59,29 @@ describe('POS refund draft audit', () => {
       metadata: expect.objectContaining({ creditNoteId: 'credit-note-1', invoiceId: 'invoice-1', amount: 100 }),
     }), { tx: true });
     expect(res.status).toHaveBeenCalledWith(201);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  test('requires a reason before creating a credit note for a Pharmacy receipt', async () => {
+    Invoice.findOne.mockResolvedValue({
+      id: 'invoice-1',
+      registerId: 'register-1',
+      client: 'client-1',
+    });
+    mockFindPharmacyRegister.mockResolvedValue({ systemTillType: 'pharmacy' });
+    const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+    const next = jest.fn();
+
+    await createCreditNote({
+      user: { id: 'cashier-1', company: { _id: 'company-1' } },
+      body: { invoice: 'invoice-1', type: 'goods_return', lines: [{ quantity: 1 }] },
+    }, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(422);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
+      code: 'PHARMACY_RETURN_REASON_REQUIRED',
+    }));
+    expect(CreditNote.create).not.toHaveBeenCalled();
     expect(next).not.toHaveBeenCalled();
   });
 });

@@ -23,6 +23,26 @@ const {
 } = require('../utils/masterDataMappers');
 const { sanitizeProductHistory } = require('../utils/productHistoryHelpers');
 
+function pharmacyTextSearchMapping(path) {
+  return {
+    target: 'customFields',
+    transform: (value) => {
+      const searchValue = value && typeof value === 'object'
+        ? value.contains || value.startsWith || value.equals
+        : value;
+      const searchText = String(searchValue || '').trim();
+      if (!searchText) return IMPOSSIBLE;
+      return {
+        customFields: {
+          path,
+          string_contains: searchText,
+          mode: 'insensitive',
+        },
+      };
+    },
+  };
+}
+
 function productDocToUpdate(doc) {
   const plain = doc.toObject ? doc.toObject() : { ...doc };
   plain.history = sanitizeProductHistory(plain.history);
@@ -91,6 +111,13 @@ const FIELD_MAP = {
       };
     },
   },
+  'customFields.pharmacy.searchText': pharmacyTextSearchMapping(['pharmacy', 'searchText']),
+  'customFields.pharmacy.genericName': pharmacyTextSearchMapping(['pharmacy', 'genericName']),
+  'customFields.pharmacy.brandName': pharmacyTextSearchMapping(['pharmacy', 'brandName']),
+  'customFields.pharmacy.manufacturerName': pharmacyTextSearchMapping(['pharmacy', 'manufacturerName']),
+  'customFields.pharmacy.strength': pharmacyTextSearchMapping(['pharmacy', 'strength']),
+  'customFields.pharmacy.atcCode': pharmacyTextSearchMapping(['pharmacy', 'atcCode']),
+  'customFields.pharmacy.atcName': pharmacyTextSearchMapping(['pharmacy', 'atcName']),
 };
 
 // productCustomFind() re-implements filter translation independently of

@@ -1,3 +1,5 @@
+const { calendarDay, isExpiredOn, isValidExpiryDate } = require('../services/pharmacyBatchSafetyService');
+
 function number(value, field) {
   const parsed = Number(value);
   if (!Number.isFinite(parsed) || parsed < 0) {
@@ -57,22 +59,35 @@ function buildReceiptPlan(lines, receiptLines) {
         batchNumber: String(batch.batchNumber || '').trim(),
         lotNumber: String(batch.lotNumber || '').trim(),
         quantity: number(batch.quantity, 'batch quantity'),
+        expiryDate: batch.expiryDate || null,
       }));
+      if (batches.some((batch) => !batch.batchNumber)) {
+        throw Object.assign(new Error('Every received tracked batch must include its batch number'), { code: 'INVALID_RECEIPT_IDENTITY' });
+      }
+      if (line.requireBatchExpiry && batches.some((batch) => !isValidExpiryDate(batch.expiryDate) || isExpiredOn(batch.expiryDate))) {
+        throw Object.assign(new Error('Every Pharmacy batch must include a valid, unexpired expiry date'), { code: 'INVALID_RECEIPT_IDENTITY' });
+      }
       const batchQty = batches.reduce((sum, batch) => sum + batch.quantity, 0);
       if (Math.abs(batchQty - receivedQty) > 0.0001) {
         throw Object.assign(new Error('Received batch quantities must equal received quantity'), { code: 'INVALID_RECEIPT_IDENTITY' });
       }
       const shipped = new Map((shippedIdentity.batches || []).map((batch) => [
         identityKey(batch),
-        Number(batch.quantity || 0),
+        { quantity: Number(batch.quantity || 0), expiryDate: batch.expiryDate || null },
       ]));
       const receivedByKey = new Map();
       for (const batch of batches) {
         const key = identityKey(batch);
         receivedByKey.set(key, (receivedByKey.get(key) || 0) + batch.quantity);
       }
-      if (receivedQty <= expectedQty && [...receivedByKey].some(([key, qty]) => qty > (shipped.get(key) || 0) + 0.0001)) {
+      if (receivedQty <= expectedQty && [...receivedByKey].some(([key, qty]) => qty > (shipped.get(key)?.quantity || 0) + 0.0001)) {
         throw Object.assign(new Error('Received batches must match the dispatched batches'), { code: 'INVALID_RECEIPT_IDENTITY' });
+      }
+      if (line.requireBatchExpiry && receivedQty <= expectedQty && batches.some((batch) => {
+        const shippedBatch = shipped.get(identityKey(batch));
+        return !shippedBatch || calendarDay(batch.expiryDate) !== calendarDay(shippedBatch.expiryDate);
+      })) {
+        throw Object.assign(new Error('Pharmacy batch expiry dates must match the dispatched stock'), { code: 'INVALID_RECEIPT_IDENTITY' });
       }
     } else {
       batches = [];

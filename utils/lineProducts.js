@@ -44,7 +44,7 @@ async function loadLineProducts(Product, lines, companyId) {
   const chunks = [];
   for (let index = 0; index < ids.length; index += 100) chunks.push(ids.slice(index, index + 100));
   const rows = (await Promise.all(chunks.map((chunk) => Product.find({ _id: { $in: chunk }, company: companyId })
-    .select('_id name sku unit isActive isStockable trackingType costingMethod currentStock averageCost')
+    .select('_id name sku unit isActive isStockable trackingType costingMethod currentStock averageCost customFields')
     .limit(chunk.length)
     .lean()))).flat();
   return new Map((rows || []).map((p) => [String(p._id), p]));

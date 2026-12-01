@@ -4,8 +4,8 @@
   "description": "Stock Management System Backend for Quantity Survey",
   "main": "server.js",
   "scripts": {
-    "start": "npm run db:generate && npm run db:migrate:deploy && concurrently --kill-others --success first --names server,worker --prefix-colors cyan,magenta \"node server.js\" \"node worker.js\"",
-    "dev": "npm run db:generate && concurrently --kill-others --success first --names server,worker --prefix-colors cyan,magenta \"nodemon server.js\" \"nodemon worker.js\"",
+    "start": "npm run db:generate && npm run db:migrate:deploy && npm run pharmacy:encrypt-patient-phi && concurrently --kill-others --success first --names server,worker --prefix-colors cyan,magenta \"node server.js\" \"node worker.js\"",
+    "dev": "npm run db:generate && npm run db:migrate:deploy && npm run pharmacy:encrypt-patient-phi && concurrently --kill-others --success first --names server,worker --prefix-colors cyan,magenta \"nodemon server.js\" \"nodemon worker.js\"",
     "worker": "node worker.js",
     "worker:dev": "nodemon worker.js",
     "migrate:backfill-account-balances": "node scripts/backfill_account_balances.js --dry-run",
@@ -23,6 +23,7 @@
     "db:generate": "prisma generate --schema=./prisma/schema.prisma",
     "db:migrate": "prisma migrate dev",
     "db:migrate:deploy": "prisma migrate deploy --schema=./prisma/schema.prisma",
+    "pharmacy:encrypt-patient-phi": "node scripts/encryptPharmacyPatientIdentities.js",
     "db:studio": "prisma studio",
     "test:phase1": "jest --runInBand test/phase1PrismaHelpers.test.js",
     "test:phase2": "jest --runInBand test/phase2MasterData.test.js",

@@ -2,6 +2,7 @@
 
 const { randomBytes } = require('crypto');
 const { consumeLegacyBatchQuantity } = require('./posTrackedStockService');
+const { allocateFefo, isExpiredOn, matchesFefoAllocation } = require('./pharmacyBatchSafetyService');
 
 function reservationError(message, code) {
   return Object.assign(new Error(message), { code });
@@ -61,68 +62,53 @@ async function reservePharmacyPendingSale(tx, {
       const requested = Array.isArray(stockUpdate.lineData.batchAllocations)
         ? stockUpdate.lineData.batchAllocations
         : [];
-      let candidates;
       if (requested.length) {
-        const ids = requested.map((allocation) => String(allocation.batchId || ''));
-        if (ids.some((id) => !id)) {
+        const ids = requested.map((allocation) => String(allocation?.batchId || '').trim().toLowerCase());
+        if (ids.some((id) => !/^[a-f\d]{24}$/.test(id)) || new Set(ids).size !== ids.length) {
           throw reservationError('The selected Pharmacy batch allocation is invalid.', 'POS_PHARMACY_BATCH_RESERVATION_INVALID');
-        }
-        candidates = await tx.$queryRawUnsafe(
-          `SELECT id, batch_no AS "batchNo", qty_on_hand AS "qtyOnHand",
-                  reserved_quantity AS "reservedQuantity", unit_cost AS "unitCost"
-             FROM stock_batches
-            WHERE company_id = $1 AND product_id = $2 AND warehouse_id = $3
-              AND id = ANY($4::char(24)[]) AND is_quarantined = FALSE
-              AND recall_status = 'active'
-              AND (expiry_date IS NULL OR expiry_date >= CURRENT_TIMESTAMP)
-            FOR UPDATE`,
-          companyId,
-          productId,
-          warehouseId,
-          ids,
-        );
-        const byId = new Map(candidates.map((batch) => [String(batch.id).trim(), batch]));
-        for (const allocation of requested) {
-          const batch = byId.get(String(allocation.batchId));
-          const allocationQuantity = Number(allocation.quantity);
-          if (!batch || !Number.isFinite(allocationQuantity) || allocationQuantity <= 0) {
-            throw reservationError('A selected Pharmacy batch is unavailable or invalid.', 'POS_PHARMACY_BATCH_RESERVATION_INVALID');
-          }
-          allocations.push({ batch, quantity: allocationQuantity });
-        }
-      } else {
-        candidates = await tx.$queryRawUnsafe(
-          `SELECT id, batch_no AS "batchNo", qty_on_hand AS "qtyOnHand",
-                  reserved_quantity AS "reservedQuantity", unit_cost AS "unitCost"
-             FROM stock_batches
-            WHERE company_id = $1 AND product_id = $2 AND warehouse_id = $3
-              AND is_quarantined = FALSE AND recall_status = 'active'
-              AND (expiry_date IS NULL OR expiry_date >= CURRENT_TIMESTAMP)
-              AND qty_on_hand > reserved_quantity
-            ORDER BY expiry_date ASC NULLS LAST, created_at ASC, id ASC
-            FOR UPDATE`,
-          companyId,
-          productId,
-          warehouseId,
-        );
-        let remaining = quantity;
-        for (const batch of candidates) {
-          if (remaining <= 0) break;
-          const take = Math.min(remaining, Number(batch.qtyOnHand) - Number(batch.reservedQuantity));
-          if (take > 0) {
-            allocations.push({ batch, quantity: take });
-            remaining -= take;
-          }
         }
       }
 
-      const allocationTotal = allocations.reduce((sum, allocation) => sum + allocation.quantity, 0);
-      if (Math.abs(allocationTotal - quantity) > 0.0000001) {
+      const candidates = await tx.$queryRawUnsafe(
+        `SELECT id, batch_no AS "batchNo", qty_on_hand AS "qtyOnHand",
+                reserved_quantity AS "reservedQuantity", unit_cost AS "unitCost",
+                expiry_date AS "expiryDate", created_at AS "createdAt",
+                pharmacy_price_ceiling AS "pharmacyPriceCeiling"
+           FROM stock_batches
+          WHERE company_id = $1 AND product_id = $2 AND warehouse_id = $3
+            AND is_quarantined = FALSE AND recall_status = 'active'
+            AND expiry_date IS NOT NULL AND expiry_date >= CURRENT_DATE
+            AND qty_on_hand > reserved_quantity
+          ORDER BY expiry_date ASC, created_at ASC, id ASC
+          FOR UPDATE`,
+        companyId,
+        productId,
+        warehouseId,
+      );
+      const expectedAllocations = allocateFefo(candidates, quantity);
+      if (!expectedAllocations) {
         throw reservationError(`Insufficient unexpired batch stock for ${stockUpdate.product.name}.`, 'WAREHOUSE_STOCK_CHANGED');
+      }
+      if (requested.length && !matchesFefoAllocation(candidates, requested, quantity)) {
+        throw reservationError('Pharmacy batches must be allocated in first-expiry-first-out order.', 'POS_PHARMACY_FEFO_REQUIRED');
+      }
+      const candidatesById = new Map(candidates.map((batch) => [String(batch.id).trim().toLowerCase(), batch]));
+      for (const allocation of expectedAllocations) {
+        const batch = candidatesById.get(allocation.batchId.toLowerCase());
+        if (!batch) throw reservationError('A Pharmacy batch changed while allocating FEFO stock.', 'WAREHOUSE_STOCK_CHANGED');
+        const ceiling = batch.pharmacyPriceCeiling == null ? null : Number(batch.pharmacyPriceCeiling);
+        const unitPrice = Number(stockUpdate.lineData.unitPrice);
+        if (stockUpdate.product.customFields?.pharmacy && ceiling != null && unitPrice > ceiling + 0.000001) {
+          throw reservationError(
+            `${stockUpdate.product.name} batch ${batch.batchNo} cannot be sold above its configured ceiling of ${ceiling} RWF per base unit.`,
+            'PHARMACY_BATCH_PRICE_CEILING_EXCEEDED',
+          );
+        }
+        allocations.push({ batch, quantity: allocation.quantity });
       }
       for (const allocation of allocations) {
         const updated = await tx.$executeRawUnsafe(
-          'UPDATE stock_batches SET reserved_quantity = reserved_quantity + $1::numeric, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND company_id = $3 AND product_id = $4 AND warehouse_id = $5 AND qty_on_hand - reserved_quantity >= $1::numeric AND is_quarantined = FALSE AND recall_status = $6 AND (expiry_date IS NULL OR expiry_date >= CURRENT_TIMESTAMP)',
+          'UPDATE stock_batches SET reserved_quantity = reserved_quantity + $1::numeric, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND company_id = $3 AND product_id = $4 AND warehouse_id = $5 AND qty_on_hand - reserved_quantity >= $1::numeric AND is_quarantined = FALSE AND recall_status = $6 AND expiry_date IS NOT NULL AND expiry_date >= CURRENT_DATE',
           allocation.quantity,
           String(allocation.batch.id).trim(),
           companyId,
@@ -197,7 +183,7 @@ async function consumeReservedPharmacyBatches(tx, {
   for (const requested of reservationLine.allocations || []) {
     const quantity = Number(requested.quantity);
     const rows = await tx.$queryRawUnsafe(
-      `SELECT batch_no AS "batchNo", unit_cost AS "unitCost", qty_on_hand AS "qtyOnHand",
+      `SELECT id, batch_no AS "batchNo", unit_cost AS "unitCost", expiry_date AS "expiryDate", qty_on_hand AS "qtyOnHand",
               reserved_quantity AS "reservedQuantity", recall_status AS "recallStatus",
               is_quarantined AS "isQuarantined", expiry_date AS "expiryDate"
          FROM stock_batches
@@ -210,7 +196,7 @@ async function consumeReservedPharmacyBatches(tx, {
     );
     const batch = rows[0];
     if (!batch || batch.isQuarantined || batch.recallStatus !== 'active'
-      || (batch.expiryDate && new Date(batch.expiryDate).getTime() < Date.now())
+      || isExpiredOn(batch.expiryDate)
       || Number(batch.qtyOnHand) < quantity || Number(batch.reservedQuantity) < quantity
       || String(batch.batchNo || '') !== String(requested.batchNo || '')) {
       throw reservationError('A reserved Pharmacy batch is no longer safe or available. Cancel the pending sale or ask a manager to review it.', 'POS_PHARMACY_RESERVED_BATCH_INVALID');
@@ -226,7 +212,13 @@ async function consumeReservedPharmacyBatches(tx, {
     await consumeLegacyBatchQuantity(companyId, productId, warehouseId, batch.batchNo, quantity, session);
     const unitCost = Number(batch.unitCost) || 0;
     totalCost += quantity * unitCost;
-    allocations.push({ batchNo: batch.batchNo, quantity, unitCost });
+    allocations.push({
+      batchId: String(requested.batchId),
+      batchNo: batch.batchNo,
+      expiryDate: batch.expiryDate || null,
+      quantity,
+      unitCost,
+    });
   }
   return { allocations, totalCost, quantity: Number(reservationLine.quantity) };
 }

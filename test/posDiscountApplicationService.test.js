@@ -122,17 +122,44 @@ describe('POS discount application service', () => {
     })).toThrow(expect.objectContaining({ code: 'POS_PRICE_CHANGED' }));
   });
 
+  test('applies discounts to a pharmacy pack price without treating its unit price as a cashier override', () => {
+    const quote = createQuote({
+      items: [{
+        productId,
+        quantity: 2,
+        salesUnitCode: 'box',
+        unitPrice: 2208,
+        catalogUnitPrice: 2208,
+        discountPct: 0,
+      }],
+      priceByLine: new Map([[0, 2208]]),
+      cartDiscountPct: 1,
+      cartDiscountReason: 'Damaged packaging',
+    });
+
+    expect(quote.lines[0]).toMatchObject({
+      quantity: 2,
+      catalogUnitPrice: 2208,
+      subtotal: 4416,
+      discountAmount: 44.16,
+    });
+    expect(quote.hasPriceOverride).toBe(false);
+  });
+
   test('builds a stable approval payload containing cart reason and till session', () => {
     expect(buildDiscountApprovalContext({
-      items: [{ productId, quantity: '2', unitPrice: '100', catalogUnitPrice: '100', discountPct: 0 }],
+      clientId: 'customer-1',
+      items: [{ productId, quantity: '2', salesUnitCode: 'box', unitPrice: '100', catalogUnitPrice: '100', discountPct: 0 }],
       warehouseId: 'warehouse-1',
       cartDiscountPct: '10',
       cartDiscountReason: 'Damaged packaging',
       tillSession: { id: 'shift-1', status: 'open' },
     })).toEqual({
+      clientId: 'customer-1',
       items: [{
         productId,
         quantity: 2,
+        salesUnitCode: 'box',
         unitPrice: 100,
         catalogUnitPrice: 100,
         discountPct: 0,
@@ -142,6 +169,16 @@ describe('POS discount application service', () => {
       cartDiscountPct: 10,
       cartDiscountReason: 'Damaged packaging',
       tillSession: { id: 'shift-1', status: 'open' },
+    });
+
+  });
+
+  test('defaults the customer and sales unit identifiers in the approval payload', () => {
+    expect(buildDiscountApprovalContext({
+      items: [{ productId, quantity: 1, unitPrice: 100, catalogUnitPrice: 100 }],
+    })).toMatchObject({
+      clientId: '',
+      items: [{ salesUnitCode: null }],
     });
   });
 });

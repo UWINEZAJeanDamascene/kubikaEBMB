@@ -17,7 +17,7 @@ jest.mock('../services/posAuditService', () => ({
 const { prisma } = require('../lib/prisma');
 const controller = require('../controllers/posTillSettingsController');
 const { writePosAuditLog } = require('../services/posAuditService');
-const { PHARMACY_PERMISSIONS } = require('../services/posPharmacyFeatureRegistry');
+const { PHARMACY_PERMISSIONS, PHARMACY_ROLES } = require('../services/posPharmacyFeatureRegistry');
 
 function response() {
   return {
@@ -93,8 +93,8 @@ describe('POS till administration settings', () => {
 
     expect(res.body.data.permissions).toContain('pharmacy.prescription.capture');
     expect(res.body.data.roles).toEqual(expect.arrayContaining([
-      { name: 'cashier', pharmacyPermissions: expect.arrayContaining(PHARMACY_PERMISSIONS) },
-      { name: 'sales', pharmacyPermissions: expect.arrayContaining(PHARMACY_PERMISSIONS) },
+      { name: 'cashier', pharmacyPermissions: expect.arrayContaining(PHARMACY_ROLES.cashier) },
+      { name: 'sales', pharmacyPermissions: expect.arrayContaining(PHARMACY_ROLES.cashier) },
       { name: 'pharmacist', pharmacyPermissions: expect.arrayContaining(['pharmacy.prescription.capture']) },
       { name: 'custom pharmacy role', pharmacyPermissions: ['pharmacy.patient.view'] },
     ]));
@@ -154,7 +154,7 @@ describe('POS till administration settings', () => {
     expect(prisma.systemSettings.update).not.toHaveBeenCalled();
   });
 
-  test('keeps all Pharmacy permissions enabled when saving cashier permissions', async () => {
+  test('keeps required cashier permissions enabled without granting reports by default', async () => {
     prisma.systemSettings.upsert.mockResolvedValue({});
     prisma.systemSettings.findUnique.mockResolvedValue({ posRolePermissions: {} });
     const res = response();
@@ -164,7 +164,7 @@ describe('POS till administration settings', () => {
       body: { roleName: 'cashier', permissions: ['pharmacy.till.sell'] },
     }, res, (error) => { throw error; });
 
-    expect(res.body.data.pharmacyPermissions).toEqual(PHARMACY_PERMISSIONS);
+    expect(res.body.data.pharmacyPermissions).toEqual(PHARMACY_ROLES.cashier);
   });
 
   test('loads settings only for the active company and applies defaults', async () => {

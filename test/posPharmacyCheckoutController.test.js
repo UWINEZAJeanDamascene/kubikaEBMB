@@ -68,7 +68,7 @@ describe('Pharmacy checkout lookup endpoints', () => {
       select: jest.fn().mockReturnThis(),
       limit: jest.fn().mockReturnThis(),
       lean: jest.fn().mockResolvedValue([
-        { _id: 'customer-1', name: 'Kigali Clinic', code: 'CL-01', contact: { phone: '0780000000' } },
+        { _id: 'customer-1', name: 'Kigali Clinic', code: 'CL-01', contact: { phone: '0780000000' }, groupTag: 'clinic' },
       ]),
     });
     const res = response();
@@ -85,7 +85,7 @@ describe('Pharmacy checkout lookup endpoints', () => {
       isWalkIn: { $ne: true },
     }));
     expect(res.body.data).toEqual([
-      { id: 'customer-1', name: 'Kigali Clinic', code: 'CL-01', phone: '0780000000' },
+      { id: 'customer-1', name: 'Kigali Clinic', code: 'CL-01', phone: '0780000000', groupTag: 'clinic' },
     ]);
   });
 
@@ -110,6 +110,7 @@ describe('Pharmacy checkout lookup endpoints', () => {
         name: 'Kigali Clinic',
         code: 'CL-01',
         contact: { phone: '0780000000' },
+        groupTag: 'clinic',
       }),
     });
     const res = response();
@@ -132,6 +133,7 @@ describe('Pharmacy checkout lookup endpoints', () => {
       name: 'Kigali Clinic',
       code: 'CL-01',
       phone: '0780000000',
+      groupTag: 'clinic',
     });
   });
 

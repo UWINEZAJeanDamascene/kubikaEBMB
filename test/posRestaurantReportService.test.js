@@ -33,6 +33,9 @@ beforeEach(() => {
   prisma.restaurantTip = { findMany: jest.fn().mockResolvedValue([]) };
   prisma.restaurantTipPayout = { findMany: jest.fn().mockResolvedValue([]) };
   prisma.restaurantTipReversal = { findMany: jest.fn().mockResolvedValue([]) };
+  prisma.restaurantMenuItem = { findMany: jest.fn().mockResolvedValue([]) };
+  prisma.restaurantOrderEvent = { findMany: jest.fn().mockResolvedValue([]) };
+  prisma.restaurantTable = { findMany: jest.fn().mockResolvedValue([]) };
   prisma.posRegister = {
     findFirst: jest.fn().mockResolvedValue({
       id: REGISTER_ID,
@@ -106,6 +109,159 @@ describe('Restaurant reports', () => {
       billsIssued: 1,
       billedTotal: 1200,
       items: [{ name: 'Tea', quantity: 2, sales: 1200 }],
+    });
+  });
+
+  test('sales by category uses the menu-category snapshot from each paid bill line', async () => {
+    const orderId = 'c'.repeat(24);
+    const invoiceId = 'd'.repeat(24);
+    const productId = 'e'.repeat(24);
+    prisma.restaurantOrder.findMany.mockResolvedValue([{ id: orderId }]);
+    prisma.restaurantBill.findMany
+      .mockResolvedValueOnce([{ id: 'f'.repeat(24), totalAmount: 1200 }])
+      .mockResolvedValueOnce([{
+        invoiceId,
+        lineSnapshot: {
+          items: [{
+            productId,
+            menuCategoryId: '1'.repeat(24),
+            menuCategoryName: 'Drinks',
+          }],
+        },
+      }]);
+    prisma.invoice.findMany.mockResolvedValue([{
+      id: invoiceId,
+      totalAmount: 1200,
+      lines: [{
+        productId,
+        productName: 'Tea',
+        qty: 2,
+        lineTotal: 1200,
+        isServiceLine: false,
+      }],
+    }]);
+
+    const report = await getRestaurantReport({
+      companyId: COMPANY_ID,
+      registerId: REGISTER_ID,
+      type: 'sales-by-category',
+      from: '2026-11-01',
+      to: '2026-11-30',
+    });
+
+    expect(report).toMatchObject({
+      invoiceCount: 1,
+      totalSales: 1200,
+      rows: [{ name: 'Drinks', quantity: 2, sales: 1200 }],
+    });
+    expect(prisma.restaurantMenuItem.findMany).not.toHaveBeenCalled();
+  });
+
+  test('sales by payment method counts only successful payments and distinct invoices', async () => {
+    const orderId = 'c'.repeat(24);
+    const invoiceId = 'd'.repeat(24);
+    prisma.restaurantOrder.findMany.mockResolvedValue([{
+      id: orderId,
+      waiterId: null,
+      status: 'paid',
+      updatedAt: new Date('2026-11-12T10:00:00.000Z'),
+    }]);
+    prisma.restaurantBill.findMany.mockResolvedValue([{
+      id: 'e'.repeat(24),
+      orderId,
+      invoiceId,
+      totalAmount: 1200,
+      lineSnapshot: { items: [] },
+    }]);
+    prisma.invoice.findMany.mockResolvedValue([{
+      id: invoiceId,
+      totalAmount: 1200,
+      invoiceDate: new Date('2026-11-12T10:00:00.000Z'),
+      lines: [],
+    }]);
+    prisma.posPayment.findMany.mockResolvedValue([
+      { saleId: invoiceId, method: 'CASH', amount: 200 },
+      { saleId: invoiceId, method: 'CASH', amount: 300 },
+      { saleId: invoiceId, method: 'CARD', amount: 700 },
+    ]);
+
+    const report = await getRestaurantReport({
+      companyId: COMPANY_ID,
+      registerId: REGISTER_ID,
+      type: 'sales-by-payment-method',
+      from: '2026-11-12',
+      to: '2026-11-12',
+    });
+
+    expect(prisma.posPayment.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ status: 'SUCCESS', saleId: { in: [invoiceId] } }),
+    }));
+    expect(report).toMatchObject({
+      totalSales: 1200,
+      rows: [
+        { name: 'CARD', paymentCount: 1, invoiceCount: 1, sales: 700 },
+        { name: 'CASH', paymentCount: 2, invoiceCount: 1, sales: 500 },
+      ],
+    });
+  });
+
+  test('comps report totals waived value and resolves the requester and approving manager', async () => {
+    const orderId = 'c'.repeat(24);
+    const requesterId = 'd'.repeat(24);
+    const managerId = 'e'.repeat(24);
+    prisma.restaurantOrder.findMany.mockResolvedValue([{
+      id: orderId,
+      orderKind: 'dining',
+      tableId: 'f'.repeat(24),
+      tabName: null,
+    }]);
+    prisma.restaurantOrderEvent.findMany.mockResolvedValue([{
+      id: '1'.repeat(24),
+      orderId,
+      actorId: managerId,
+      createdAt: new Date('2026-11-12T10:00:00.000Z'),
+      payloadJson: {
+        itemId: '2'.repeat(24),
+        requestedById: requesterId,
+        reason: 'Service recovery',
+        snapshot: {
+          items: [{
+            id: '2'.repeat(24),
+            name: 'Burger',
+            quantity: 2,
+            unitPrice: 500,
+            modifiers: [{ priceAdjustment: 50 }],
+          }],
+        },
+      },
+    }]);
+    prisma.restaurantTable.findMany.mockResolvedValue([{ id: 'f'.repeat(24), name: 'Table 4' }]);
+    prisma.user.findMany.mockResolvedValue([
+      { id: requesterId, name: 'Waiter' },
+      { id: managerId, name: 'Manager' },
+    ]);
+
+    const report = await getRestaurantReport({
+      companyId: COMPANY_ID,
+      registerId: REGISTER_ID,
+      type: 'comps',
+      from: '2026-11-12',
+      to: '2026-11-12',
+    });
+
+    expect(report).toMatchObject({
+      count: 1,
+      totalQuantity: 2,
+      totalValue: 1100,
+      rows: [{
+        name: 'Burger',
+        quantity: 2,
+        waivedSubtotal: 1100,
+        reason: 'Service recovery',
+        requestedByName: 'Waiter',
+        approvedByName: 'Manager',
+        tableName: 'Table 4',
+      }],
     });
   });
 

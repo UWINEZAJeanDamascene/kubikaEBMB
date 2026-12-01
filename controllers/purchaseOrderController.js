@@ -321,7 +321,7 @@ exports.getPurchaseOrder = async (req, res, next) => {
       .populate('warehouse', 'name code')
       .populate('createdBy', 'name email')
       .populate('approvedBy', 'name email')
-      .populate('lines.product', 'name sku unit trackingType')
+      .populate('lines.product', 'name sku unit trackingType customFields.pharmacy')
       .populate('lines.budgetId', 'name fiscalYear')
       .populate('lines.accountId', 'code name');
     

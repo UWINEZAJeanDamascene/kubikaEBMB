@@ -90,6 +90,25 @@ describe('POS audit logging', () => {
     });
   });
 
+  test.each([
+    'RESTAURANT_ORDER_BILL_ISSUED',
+    'RESTAURANT_ORDER_BILL_PAID',
+    'RESTAURANT_CUSTOM_ITEM_PRICED',
+    'RESTAURANT_COURSE_HOLD_UPDATED',
+    'RESTAURANT_TICKET_RETRY_REQUESTED',
+    'RESTAURANT_CASH_TIP_CAPTURED',
+    'RESTAURANT_CASH_TIP_PAID_OUT',
+    'RESTAURANT_CASH_TIP_REVERSED',
+  ])('accepts Restaurant audit event %s', async (event) => {
+    prisma.posAuditLog.create.mockImplementation(async ({ data }) => data);
+
+    await writePosAuditLog({ companyId: 'company', event });
+
+    expect(prisma.posAuditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ companyId: 'company', event }),
+    });
+  });
+
   test('samples repeated denials while retaining exact rolling-window counts in emitted events', async () => {
     prisma.posAuditLog.create.mockImplementation(async ({ data }) => data);
     expect([1, 2, 3, 4, 5, 6, 7, 8].filter(shouldSampleDenial)).toEqual([1, 2, 3, 4, 5, 8]);
@@ -220,6 +239,10 @@ describe('POS audit logging', () => {
     expect(POS_AUDIT_EVENTS.has('GIFT_CARD_REDEEMED')).toBe(true);
     expect(POS_AUDIT_EVENTS.has('GIFT_CARD_REFUNDED')).toBe(true);
     expect(POS_AUDIT_EVENTS.has('PHARMACY_SETTINGS_UPDATED')).toBe(true);
+    expect(POS_AUDIT_EVENTS.has('PHARMACY_PHARMACIST_REGISTRATION_VERIFIED')).toBe(true);
+    expect(POS_AUDIT_EVENTS.has('PHARMACY_PHARMACIST_REGISTRATION_UPDATED')).toBe(true);
+    expect(POS_AUDIT_EVENTS.has('PHARMACY_PHARMACIST_REGISTRATION_REVOKED')).toBe(true);
+    expect(POS_AUDIT_EVENTS.has('PHARMACY_PRESCRIPTION_SCAN_UPLOADED')).toBe(true);
     expect(POS_AUDIT_EVENTS.has('POS_PHARMACY_ROLE_PERMISSIONS_UPDATED')).toBe(true);
     expect(POS_AUDIT_EVENTS.has('PHARMACY_INSURANCE_PROVIDER_CREATED')).toBe(true);
     expect(POS_AUDIT_EVENTS.has('PHARMACY_INSURANCE_PROVIDER_UPDATED')).toBe(true);
@@ -227,6 +250,30 @@ describe('POS audit logging', () => {
     await expect(writePosAuditLog({ companyId: 'company', event: 'UNKNOWN' })).rejects.toThrow('Unsupported POS audit event');
     await expect(writePosAuditLog({ event: 'SESSION_ENDED' })).rejects.toThrow('A company is required');
     expect(prisma.posAuditLog.create).not.toHaveBeenCalled();
+  });
+
+  test('records pharmacist registration verification, update, and revocation events', async () => {
+    prisma.posAuditLog.create.mockImplementation(async ({ data }) => data);
+
+    for (const event of [
+      'PHARMACY_PHARMACIST_REGISTRATION_VERIFIED',
+      'PHARMACY_PHARMACIST_REGISTRATION_UPDATED',
+      'PHARMACY_PHARMACIST_REGISTRATION_REVOKED',
+    ]) {
+      await writePosAuditLog({
+        companyId: 'company',
+        userId: 'tenant-admin',
+        event,
+        metadata: { pharmacistUserId: 'pharmacist-user' },
+      });
+    }
+
+    expect(prisma.posAuditLog.create).toHaveBeenCalledTimes(3);
+    expect(prisma.posAuditLog.create.mock.calls.map(([call]) => call.data.event)).toEqual([
+      'PHARMACY_PHARMACIST_REGISTRATION_VERIFIED',
+      'PHARMACY_PHARMACIST_REGISTRATION_UPDATED',
+      'PHARMACY_PHARMACIST_REGISTRATION_REVOKED',
+    ]);
   });
 
   test('accepts cashier receipt print lifecycle audit events', async () => {

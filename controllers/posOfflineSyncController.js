@@ -6,6 +6,9 @@ const posPaymentsV2Controller = require('./posPaymentsV2Controller');
 const posCashMovementController = require('./posCashMovementController');
 const { createDirectSale } = require('./salesLegacyController');
 const { pullChanges } = require('../services/posOfflineSyncDeltaService');
+const { getEffectiveBranchProfile } = require('../services/pharmacyBranchProfileService');
+const restaurantOrderService = require('../services/posRestaurantOrderService');
+const restaurantBillService = require('../services/posRestaurantBillService');
 const {
   POS_APP_CURRENT_VERSION,
   POS_APP_MINIMUM_VERSION,
@@ -444,6 +447,92 @@ async function executeCashMovement(req, operation) {
       }));
     }
     throw error;
+  }
+}
+
+async function executeRestaurantCommand(req, operation) {
+  const { command, data } = operation.payload;
+  if (typeof command !== 'string' || !data || typeof data !== 'object' || Array.isArray(data)) {
+    const error = new Error('Restaurant offline command payload is invalid.');
+    error.code = 'POS_RESTAURANT_OFFLINE_COMMAND_INVALID';
+    error.statusCode = 400;
+    throw error;
+  }
+  const companyId = String(req.posAuthContext.company.id);
+  const actor = {
+    userId: String(req.posAuthContext.session.userId),
+    registerId: String(req.posAuthContext.register.id || req.posAuthContext.register.code),
+    name: String(req.posAuthContext.user?.name || ''),
+    trainingMode: Boolean(req.posAuthContext.register.trainingMode),
+    permissions: Array.isArray(req.posPermissions) ? req.posPermissions : [],
+  };
+  switch (command) {
+    case 'OPEN_ORDER':
+      return restaurantOrderService.openOrder(
+        companyId,
+        { ...data, offlineOrderId: data.offlineOrderId || operation.operationId.slice(0, 24) },
+        actor,
+        operation.operationId,
+      );
+    case 'ADD_ITEMS':
+      return restaurantOrderService.addUnsentItems(
+        companyId,
+        data.orderId,
+        { items: data.items },
+        actor,
+        operation.operationId,
+      );
+    case 'SEND_ROUND':
+      return restaurantOrderService.sendRound(
+        companyId,
+        data.orderId,
+        data.body || {},
+        actor,
+        operation.operationId,
+      );
+    case 'UPDATE_TICKET_STATUS':
+      return restaurantOrderService.updateTicketStatus(
+        companyId,
+        data.ticketId,
+        { status: data.status },
+        actor,
+        operation.operationId,
+      );
+    case 'CREATE_RESERVATION':
+      return restaurantOrderService.createReservation(
+        companyId,
+        data,
+        actor,
+      );
+    case 'CANCEL_RESERVATION':
+      return restaurantOrderService.cancelReservation(
+        companyId,
+        data.reservationId,
+        actor,
+      );
+    case 'SETTLE_CASH': {
+      const requestBody = data.body && typeof data.body === 'object' && !Array.isArray(data.body)
+        ? data.body
+        : { payments: data.payments };
+      const payments = Array.isArray(requestBody.payments) ? requestBody.payments : [];
+      if (payments.length !== 1
+        || String(payments[0]?.method || '').toUpperCase() !== 'CASH'
+        || !Number.isSafeInteger(payments[0]?.amount)
+        || payments[0]?.amount <= 0) {
+        const error = new Error('Only cash may be recorded provisionally while Restaurant tills are offline.');
+        error.code = 'POS_RESTAURANT_OFFLINE_PAYMENT_METHOD_BLOCKED';
+        error.statusCode = 400;
+        throw error;
+      }
+      const request = controllerRequest(req, operation, requestBody, operation.operationId);
+      return restaurantBillService.settleBill(companyId, data.billId, request);
+    }
+    default: {
+      const error = new Error('This Restaurant offline command is not supported.');
+      error.code = 'POS_RESTAURANT_OFFLINE_COMMAND_UNSUPPORTED';
+      error.statusCode = 400;
+      throw error;
+    }
   }
 }
 
@@ -957,7 +1046,9 @@ async function processOperation(req, operation) {
     }
     const result = operation.type === 'CASH_MOVEMENT'
       ? await executeCashMovement(req, operation)
-      : await executeSale(req, operation);
+      : operation.type === 'RESTAURANT_COMMAND'
+        ? await executeRestaurantCommand(req, operation)
+        : await executeSale(req, operation);
     const outcome = { success: true, result };
     await persistOutcome(companyId, operation.deviceId, operation.operationId, outcome);
     return { operationId: operation.operationId, status: 'synced', replayed: false, result };
@@ -1087,6 +1178,178 @@ exports.push = async (req, res, next) => {
           )),
         },
       },
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+function restaurantOperationResource(operation) {
+  const command = String(operation?.payload?.command || '').toUpperCase();
+  const data = operation?.payload?.data && typeof operation.payload.data === 'object'
+    ? operation.payload.data
+    : {};
+  if (['OPEN_ORDER', 'ADD_ITEMS', 'SEND_ROUND', 'SET_COURSE_HOLD', 'TRANSFER_ORDER', 'MERGE_ORDERS', 'VOID_SENT_ITEM', 'COMP_SENT_ITEM', 'SETTLE_CASH'].includes(command)) {
+    const id = String(data.orderId || data.offlineOrderId || '');
+    return id ? `order:${id}` : null;
+  }
+  if (['CREATE_RESERVATION', 'CANCEL_RESERVATION'].includes(command)) {
+    const id = String(data.offlineReservationId || data.reservationId || '');
+    return id ? `reservation:${id}` : null;
+  }
+  return null;
+}
+
+exports.cancelRestaurantQueue = async (req, res, next) => {
+  try {
+    const context = req.posAuthContext;
+    const companyId = String(context?.company?.id || '');
+    const device = req.posDevice || context?.posDevice;
+    const registerId = String(context?.register?.code || context?.register?.id || '');
+    const userId = String(context?.session?.userId || '');
+    const operations = req.body?.operations;
+    const reason = String(req.body?.reason || '').trim();
+    const cashReconciled = req.body?.cashReconciled === true;
+    if (!companyId || !device?.deviceId || !registerId || !userId) {
+      return res.status(403).json({ success: false, code: 'POS_SYNC_MANAGER_REQUIRED', message: 'A signed-in Restaurant manager and enrolled device are required.' });
+    }
+    if (!Array.isArray(operations) || operations.length < 1 || operations.length > MAX_PUSH_OPERATIONS
+      || reason.length < 10 || reason.length > 1000) {
+      return res.status(400).json({ success: false, code: 'POS_SYNC_CANCELLATION_INVALID', message: 'Select valid queued operations and enter a reason of 10 to 1000 characters.' });
+    }
+    const selected = [...operations].sort((left, right) => Number(left?.sequence) - Number(right?.sequence));
+    const first = selected[0];
+    const resource = restaurantOperationResource(first);
+    if (!resource) {
+      return res.status(400).json({ success: false, code: 'POS_SYNC_CANCELLATION_RESOURCE_INVALID', message: 'Only queued actions linked to the same Restaurant order or reservation can be cancelled together.' });
+    }
+    const seenSequences = new Set();
+    const seenIds = new Set();
+    for (const operation of selected) {
+      const validation = validateOperationEnvelope(operation);
+      if (!validation.valid
+        || operation.type !== 'RESTAURANT_COMMAND'
+        || operation.companyId !== companyId
+        || operation.deviceId !== String(device.deviceId)
+        || operation.registerId !== registerId
+        || !verifyOperationSignature(operation, device.publicKey)
+        || restaurantOperationResource(operation) !== resource
+        || seenSequences.has(operation.sequence)
+        || seenIds.has(operation.operationId)) {
+        return res.status(400).json({ success: false, code: 'POS_SYNC_CANCELLATION_OPERATION_INVALID', message: 'A selected action is invalid, unsigned, or belongs to a different Restaurant order or reservation.' });
+      }
+      if (String(operation.payload?.command || '').toUpperCase() === 'SETTLE_CASH' && !cashReconciled) {
+        return res.status(409).json({ success: false, code: 'POS_SYNC_CASH_RECONCILIATION_REQUIRED', message: 'Confirm that every included offline cash capture has been reconciled before cancelling it.' });
+      }
+      seenSequences.add(operation.sequence);
+      seenIds.add(operation.operationId);
+    }
+
+    await dbClient().$transaction(async (tx) => {
+      const firstRows = await tx.$queryRawUnsafe(
+        `SELECT operation_state AS state
+           FROM pos_processed_operations
+          WHERE company_id = $1 AND device_id = $2 AND operation_id = $3
+          FOR UPDATE`,
+        companyId,
+        device.deviceId,
+        first.operationId,
+      );
+      if (firstRows[0]?.state !== 'needs_review') {
+        throw Object.assign(new Error('The first selected operation is not awaiting manager review.'), {
+          status: 409,
+          code: 'POS_SYNC_CANCELLATION_NOT_REVIEWABLE',
+        });
+      }
+
+      for (const operation of selected) {
+        const rows = await tx.$queryRawUnsafe(
+          `SELECT operation_state AS state
+             FROM pos_processed_operations
+            WHERE company_id = $1 AND device_id = $2 AND operation_id = $3
+            FOR UPDATE`,
+          companyId,
+          device.deviceId,
+          operation.operationId,
+        );
+        const existing = rows[0];
+        if (existing?.state === 'synced') {
+          throw Object.assign(new Error('A selected operation has already synchronized and cannot be cancelled.'), {
+            status: 409,
+            code: 'POS_SYNC_CANCELLATION_ALREADY_SYNCED',
+          });
+        }
+        if (existing && existing.state !== 'needs_review' && existing.state !== 'retry_wait') {
+          throw Object.assign(new Error('A selected operation is still processing and cannot be cancelled yet.'), {
+            status: 409,
+            code: 'POS_SYNC_CANCELLATION_IN_PROGRESS',
+          });
+        }
+        const result = JSON.stringify({
+          cancelled: true,
+          resolution: 'MANAGER_CANCELLED',
+          reason,
+        });
+        if (existing) {
+          await tx.$executeRawUnsafe(
+            `UPDATE pos_processed_operations
+                SET operation_state = 'synced', result = $4::jsonb, error = NULL,
+                    processed_at = CURRENT_TIMESTAMP
+              WHERE company_id = $1 AND device_id = $2 AND operation_id = $3`,
+            companyId,
+            device.deviceId,
+            operation.operationId,
+            result,
+          );
+        } else {
+          await tx.$executeRawUnsafe(
+            `INSERT INTO pos_processed_operations
+              (id, company_id, device_id, operation_id, register_id, sequence, payload_hash,
+               operation_state, device_time, clock_skew_ms, result, processed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'synced', $8, 0, $9::jsonb, CURRENT_TIMESTAMP)`,
+            randomBytes(12).toString('hex'),
+            companyId,
+            device.deviceId,
+            operation.operationId,
+            operation.registerId,
+            operation.sequence,
+            hashOperation(operation),
+            new Date(operation.deviceTime),
+            result,
+          );
+        }
+        await tx.$executeRawUnsafe(
+          `UPDATE pos_sync_exceptions
+              SET status = 'resolved', resolution = 'RESTAURANT_OPERATION_CANCELLED',
+                  resolution_reason = $1, resolved_by_id = $2, resolved_at = CURRENT_TIMESTAMP,
+                  updated_at = CURRENT_TIMESTAMP
+            WHERE company_id = $3 AND device_id = $4 AND operation_id = $5 AND status <> 'resolved'`,
+          reason,
+          userId,
+          companyId,
+          device.deviceId,
+          operation.operationId,
+        );
+      }
+      await writePosAuditLog({
+        companyId,
+        registerId: context.register.id,
+        userId,
+        event: 'POS_OFFLINE_EXCEPTION_RESOLVED',
+        metadata: {
+          action: 'RESTAURANT_OPERATION_CANCELLED',
+          resource,
+          operationIds: selected.map((operation) => operation.operationId),
+          sequences: selected.map((operation) => operation.sequence),
+          reason,
+          cashReconciled,
+        },
+        ip: requestIp(req),
+      }, tx);
+    });
+    return res.json({
+      success: true,
+      data: { cancelledOperationIds: selected.map((operation) => operation.operationId) },
     });
   } catch (error) {
     return next(error);
@@ -1257,6 +1520,19 @@ exports.pull = async (req, res, next) => {
         message: 'The selected warehouse is unavailable for this company.',
       });
     }
+    const register = req.posAuthContext.register;
+    const isPharmacyRegister = String(register?.systemTillType || '').toLowerCase() === 'pharmacy';
+    const branchId = isPharmacyRegister ? String(register?.branchId || '') : '';
+    if (branchId && warehouseId !== branchId) {
+      return res.status(403).json({
+        success: false,
+        code: 'PHARMACY_BRANCH_WAREHOUSE_MISMATCH',
+        message: 'This Pharmacy register can only sync offline changes for its assigned branch.',
+      });
+    }
+    const branchProfile = branchId
+      ? await getEffectiveBranchProfile(dbClient(), String(req.posAuthContext.company.id), branchId)
+      : null;
     const device = req.posAuthContext?.posDevice;
     if (!device) {
       return res.status(401).json({
@@ -1282,6 +1558,7 @@ exports.pull = async (req, res, next) => {
       warehouseId,
       registerId: String(req.posAuthContext.register.id),
       tillType: String(req.posAuthContext.register.systemTillType || 'retail'),
+      priceListIdOverride: branchProfile?.priceListId || null,
       cursor: req.query?.cursor,
     });
     return res.json({ success: true, data });
@@ -1291,6 +1568,7 @@ exports.pull = async (req, res, next) => {
 };
 
 exports._private = {
+  executeRestaurantCommand,
   executeSale,
   hashOperation,
   processOperation,

@@ -1035,7 +1035,16 @@ model Company {
   pharmacyInsuranceClaimAttempts    PharmacyInsuranceClaimAttempt[]
   pharmacyInsuranceClaimAdjustments PharmacyInsuranceClaimAdjustment[]
   pharmacyInsuranceSettlements      PharmacyInsuranceSettlement[]
+  pharmacyInsuranceFormularyItems   PharmacyInsuranceFormularyItem[]
   pharmacyPrescriptions             PharmacyPrescription[]
+  pharmacyPrescriptionScans         PharmacyPrescriptionScan[]
+  pharmacyRegisteredPharmacists     PharmacyRegisteredPharmacist[]
+  pharmacyControlledLedgerEntries   PharmacyControlledLedgerEntry[]
+  pharmacyDrugInteractionRules      PharmacyDrugInteractionRule[]
+  pharmacyColdStorageUnits          PharmacyColdStorageUnit[]
+  pharmacyBranchProfiles            PharmacyBranchProfile[]
+  pharmacyTemperatureLogs           PharmacyTemperatureLog[]
+  invoiceLineBatchAllocations       InvoiceLineBatchAllocation[]
   posNonPostingDocuments            PosNonPostingDocument[]
   posPrintPairingCodes              PosPrintPairingCode[]
   posPrintAgents                    PosPrintAgent[]
@@ -1067,6 +1076,7 @@ model Company {
   posCheques                        PosCheque[]
   posPaymentSettings                PosPaymentSettings?
   restaurantBillingSettings         RestaurantBillingSettings?
+  restaurantTaxOverrideIssues       RestaurantTaxOverrideIssue[]
   restaurantTips                    RestaurantTip[]
   restaurantTipPayouts              RestaurantTipPayout[]
   restaurantTipReversals            RestaurantTipReversal[]
@@ -1114,75 +1124,78 @@ model EbmSequenceCounter {
 }
 
 model User {
-  id                                 String                     @id @db.Char(24)
+  id                                 String                         @id @db.Char(24)
   name                               String
   email                              String
   password                           String
-  refreshToken                       String?                    @map("refresh_token")
-  refreshTokenHash                   String?                    @map("refresh_token_hash")
-  companyId                          String?                    @map("company_id") @db.Char(24)
-  role                               String                     @default("viewer")
-  departmentId                       String?                    @map("department_id") @db.Char(24)
-  branchId                           String?                    @map("branch_id") @db.Char(24)
-  ebmBranchUsers                     Json                       @default("[]") @map("ebm_branch_users")
-  isActive                           Boolean                    @default(true) @map("is_active")
-  lastLogin                          DateTime?                  @map("last_login") @db.Timestamptz(3)
-  createdById                        String?                    @map("created_by") @db.Char(24)
-  mustChangePassword                 Boolean                    @default(false) @map("must_change_password")
-  passwordChangedAt                  DateTime?                  @map("password_changed_at") @db.Timestamptz(3)
-  tempPassword                       Boolean                    @default(false) @map("temp_password")
+  refreshToken                       String?                        @map("refresh_token")
+  refreshTokenHash                   String?                        @map("refresh_token_hash")
+  companyId                          String?                        @map("company_id") @db.Char(24)
+  role                               String                         @default("viewer")
+  departmentId                       String?                        @map("department_id") @db.Char(24)
+  branchId                           String?                        @map("branch_id") @db.Char(24)
+  ebmBranchUsers                     Json                           @default("[]") @map("ebm_branch_users")
+  isActive                           Boolean                        @default(true) @map("is_active")
+  lastLogin                          DateTime?                      @map("last_login") @db.Timestamptz(3)
+  createdById                        String?                        @map("created_by") @db.Char(24)
+  mustChangePassword                 Boolean                        @default(false) @map("must_change_password")
+  passwordChangedAt                  DateTime?                      @map("password_changed_at") @db.Timestamptz(3)
+  tempPassword                       Boolean                        @default(false) @map("temp_password")
   avatar                             String?
   phone                              String?
-  jobTitle                           String?                    @map("job_title")
+  jobTitle                           String?                        @map("job_title")
   bio                                String?
-  twoFAEnabled                       Boolean                    @default(false) @map("two_fa_enabled")
-  twoFASecret                        String?                    @map("two_fa_secret")
-  twoFAConfirmed                     Boolean                    @default(false) @map("two_fa_confirmed")
-  ipWhitelist                        String[]                   @default([]) @map("ip_whitelist")
-  failedLoginAttempts                Int                        @default(0) @map("failed_login_attempts")
-  lockedUntil                        DateTime?                  @map("locked_until") @db.Timestamptz(3)
-  passwordResetToken                 String?                    @map("password_reset_token")
-  passwordResetExpires               DateTime?                  @map("password_reset_expires") @db.Timestamptz(3)
-  createdAt                          DateTime                   @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt                          DateTime                   @updatedAt @map("updated_at") @db.Timestamptz(3)
+  twoFAEnabled                       Boolean                        @default(false) @map("two_fa_enabled")
+  twoFASecret                        String?                        @map("two_fa_secret")
+  twoFAConfirmed                     Boolean                        @default(false) @map("two_fa_confirmed")
+  ipWhitelist                        String[]                       @default([]) @map("ip_whitelist")
+  failedLoginAttempts                Int                            @default(0) @map("failed_login_attempts")
+  lockedUntil                        DateTime?                      @map("locked_until") @db.Timestamptz(3)
+  passwordResetToken                 String?                        @map("password_reset_token")
+  passwordResetExpires               DateTime?                      @map("password_reset_expires") @db.Timestamptz(3)
+  createdAt                          DateTime                       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                          DateTime                       @updatedAt @map("updated_at") @db.Timestamptz(3)
   actionLogs                         ActionLog[]
   auditLogs                          AuditLog[]
-  createdCompanies                   Company[]                  @relation("CompanyCreatedBy")
+  createdCompanies                   Company[]                      @relation("CompanyCreatedBy")
   companyUsers                       CompanyUser[]
   notifications                      Notification[]
   refreshTokens                      RefreshToken[]
   tillSessions                       TillSession[]
   posUserCredentials                 PosUserCredential[]
   posRegisterAccess                  PosRegisterAccess[]
-  posSessions                        PosSession[]               @relation("PosSessionUser")
-  posRequestedApprovals              PosApproval[]              @relation("PosApprovalRequestedBy")
-  posApprovedApprovals               PosApproval[]              @relation("PosApprovalApprovedBy")
-  posApprovalRequestsCreated         PosApprovalRequest[]       @relation("PosApprovalRequestCashier")
-  posApprovalRequestsDecided         PosApprovalRequest[]       @relation("PosApprovalRequestDecisionBy")
-  posApprovalRequestsAssigned        PosApprovalRequest[]       @relation("PosApprovalRequestAssignedManager")
-  openedPosShifts                    PosShift[]                 @relation("PosShiftOpenedBy")
-  closedPosShifts                    PosShift[]                 @relation("PosShiftClosedBy")
-  approvedPosShifts                  PosShift[]                 @relation("PosShiftApprovedBy")
-  createdPosShiftCorrections         PosShiftCorrectionReport[] @relation("PosShiftCorrectionReportCreatedBy")
-  createdPosPrintPairingCodes        PosPrintPairingCode[]      @relation("PosPrintPairingCodeCreator")
-  createdPosPrintJobs                PosPrintJob[]              @relation("PosPrintJobCreator")
-  performedPosCashMovements          PosCashMovement[]          @relation("PosCashMovementPerformedBy")
-  approvedPosCashMovements           PosCashMovement[]          @relation("PosCashMovementApprovedBy")
-  posShiftInvoices                   Invoice[]                  @relation("PosInvoiceCashier")
-  posPayments                        PosPayment[]               @relation("PosPaymentCashier")
-  confirmedPosPayments               PosPayment[]               @relation("PosPaymentConfirmedBy")
-  reconciledPosPayments              PosPayment[]               @relation("PosPaymentReconciledBy")
-  approvedPosPaymentRefunds          PosPaymentRefund[]         @relation("PosPaymentRefundApprovedBy")
-  releasedRestaurantBillPaymentLocks RestaurantBillPayment[]    @relation("RestaurantBillPaymentLockReleasedBy")
+  posSessions                        PosSession[]                   @relation("PosSessionUser")
+  pharmacyRegisteredPharmacistFor    PharmacyRegisteredPharmacist[] @relation("PharmacyRegisteredPharmacistUser")
+  pharmacyRegistrationsVerified      PharmacyRegisteredPharmacist[] @relation("PharmacyRegisteredPharmacistVerifiedBy")
+  pharmacyPrescriptionScansUploaded  PharmacyPrescriptionScan[]     @relation("PharmacyPrescriptionScanUploadedBy")
+  posRequestedApprovals              PosApproval[]                  @relation("PosApprovalRequestedBy")
+  posApprovedApprovals               PosApproval[]                  @relation("PosApprovalApprovedBy")
+  posApprovalRequestsCreated         PosApprovalRequest[]           @relation("PosApprovalRequestCashier")
+  posApprovalRequestsDecided         PosApprovalRequest[]           @relation("PosApprovalRequestDecisionBy")
+  posApprovalRequestsAssigned        PosApprovalRequest[]           @relation("PosApprovalRequestAssignedManager")
+  openedPosShifts                    PosShift[]                     @relation("PosShiftOpenedBy")
+  closedPosShifts                    PosShift[]                     @relation("PosShiftClosedBy")
+  approvedPosShifts                  PosShift[]                     @relation("PosShiftApprovedBy")
+  createdPosShiftCorrections         PosShiftCorrectionReport[]     @relation("PosShiftCorrectionReportCreatedBy")
+  createdPosPrintPairingCodes        PosPrintPairingCode[]          @relation("PosPrintPairingCodeCreator")
+  createdPosPrintJobs                PosPrintJob[]                  @relation("PosPrintJobCreator")
+  performedPosCashMovements          PosCashMovement[]              @relation("PosCashMovementPerformedBy")
+  approvedPosCashMovements           PosCashMovement[]              @relation("PosCashMovementApprovedBy")
+  posShiftInvoices                   Invoice[]                      @relation("PosInvoiceCashier")
+  posPayments                        PosPayment[]                   @relation("PosPaymentCashier")
+  confirmedPosPayments               PosPayment[]                   @relation("PosPaymentConfirmedBy")
+  reconciledPosPayments              PosPayment[]                   @relation("PosPaymentReconciledBy")
+  approvedPosPaymentRefunds          PosPaymentRefund[]             @relation("PosPaymentRefundApprovedBy")
+  releasedRestaurantBillPaymentLocks RestaurantBillPayment[]        @relation("RestaurantBillPaymentLockReleasedBy")
   createdPosHeldSales                PosHeldSale[]
   roles                              UserRole[]
   sessions                           UserSession[]
-  company                            Company?                   @relation(fields: [companyId], references: [id])
-  createdBy                          User?                      @relation("UserCreatedBy", fields: [createdById], references: [id])
-  createdUsers                       User[]                     @relation("UserCreatedBy")
+  company                            Company?                       @relation(fields: [companyId], references: [id])
+  createdBy                          User?                          @relation("UserCreatedBy", fields: [createdById], references: [id])
+  createdUsers                       User[]                         @relation("UserCreatedBy")
   projectMemberships                 ProjectMember[]
-  changedModuleEntitlements          CompanyModuleEntitlement[] @relation("CompanyModuleEntitlementChangedBy")
-  platformModuleAuditLogs            PlatformModuleAuditLog[]   @relation("PlatformModuleAuditActor")
+  changedModuleEntitlements          CompanyModuleEntitlement[]     @relation("CompanyModuleEntitlementChangedBy")
+  platformModuleAuditLogs            PlatformModuleAuditLog[]       @relation("PlatformModuleAuditActor")
 
   @@unique([companyId, email])
   @@index([email])
@@ -1435,45 +1448,46 @@ model TillSession {
 
 /// Company-managed POS registers with a short-lived one-time device claim code.
 model PosRegister {
-  id                     String                     @id @db.Char(24)
-  companyId              String                     @map("company_id") @db.Char(24)
-  branchId               String?                    @map("branch_id") @db.Char(24)
-  code                   String                     @db.VarChar(80)
-  name                   String                     @db.VarChar(120)
-  location               String?                    @db.VarChar(160)
-  isActive               Boolean                    @default(true) @map("is_active")
-  claimedDeviceId        String?                    @map("claimed_device_id") @db.VarChar(80)
-  claimedAt              DateTime?                  @map("claimed_at") @db.Timestamptz(3)
-  claimCodeHash          String?                    @map("claim_code_hash") @db.VarChar(64)
-  claimExpiresAt         DateTime?                  @map("claim_expires_at") @db.Timestamptz(3)
-  claimCodeUsedAt        DateTime?                  @map("claim_code_used_at") @db.Timestamptz(3)
-  trainingMode           Boolean                    @default(false) @map("training_mode")
-  systemTillType         String                     @default("retail") @map("system_till_type") @db.VarChar(40)
-  discountLabel          String?                    @map("discount_label") @db.VarChar(80)
-  deviceTokenHash        String?                    @unique @map("device_token_hash") @db.VarChar(64)
-  lastSeenAt             DateTime?                  @map("last_seen_at") @db.Timestamptz(3)
-  createdById            String?                    @map("created_by_id") @db.Char(24)
-  createdAt              DateTime                   @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt              DateTime                   @updatedAt @map("updated_at") @db.Timestamptz(3)
-  company                Company                    @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  access                 PosRegisterAccess[]
-  sessions               PosSession[]
-  approvals              PosApproval[]
-  shifts                 PosShift[]
-  cashMovements          PosCashMovement[]
-  zReports               PosZReport[]
-  shiftCorrectionReports PosShiftCorrectionReport[]
-  payments               PosPayment[]
-  ebmSubmissionQueues    EbmSubmissionQueue[]       @relation("EbmSubmissionRegister")
-  ebmReceiptReprints     PosEbmReceiptReprint[]
-  nonPostingDocuments    PosNonPostingDocument[]
-  printPairingCodes      PosPrintPairingCode[]
-  printAgents            PosPrintAgent[]
-  printJobs              PosPrintJob[]
-  printDocuments         PosPrintDocument[]
-  hardwareDevices        PosHardwareDevice[]
-  approvalRequests       PosApprovalRequest[]
-  devices                PosDevice[]
+  id                      String                       @id @db.Char(24)
+  companyId               String                       @map("company_id") @db.Char(24)
+  branchId                String?                      @map("branch_id") @db.Char(24)
+  code                    String                       @db.VarChar(80)
+  name                    String                       @db.VarChar(120)
+  location                String?                      @db.VarChar(160)
+  isActive                Boolean                      @default(true) @map("is_active")
+  claimedDeviceId         String?                      @map("claimed_device_id") @db.VarChar(80)
+  claimedAt               DateTime?                    @map("claimed_at") @db.Timestamptz(3)
+  claimCodeHash           String?                      @map("claim_code_hash") @db.VarChar(64)
+  claimExpiresAt          DateTime?                    @map("claim_expires_at") @db.Timestamptz(3)
+  claimCodeUsedAt         DateTime?                    @map("claim_code_used_at") @db.Timestamptz(3)
+  trainingMode            Boolean                      @default(false) @map("training_mode")
+  systemTillType          String                       @default("retail") @map("system_till_type") @db.VarChar(40)
+  discountLabel           String?                      @map("discount_label") @db.VarChar(80)
+  deviceTokenHash         String?                      @unique @map("device_token_hash") @db.VarChar(64)
+  lastSeenAt              DateTime?                    @map("last_seen_at") @db.Timestamptz(3)
+  createdById             String?                      @map("created_by_id") @db.Char(24)
+  createdAt               DateTime                     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt               DateTime                     @updatedAt @map("updated_at") @db.Timestamptz(3)
+  company                 Company                      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  access                  PosRegisterAccess[]
+  sessions                PosSession[]
+  approvals               PosApproval[]
+  shifts                  PosShift[]
+  cashMovements           PosCashMovement[]
+  zReports                PosZReport[]
+  shiftCorrectionReports  PosShiftCorrectionReport[]
+  payments                PosPayment[]
+  ebmSubmissionQueues     EbmSubmissionQueue[]         @relation("EbmSubmissionRegister")
+  ebmReceiptReprints      PosEbmReceiptReprint[]
+  nonPostingDocuments     PosNonPostingDocument[]
+  printPairingCodes       PosPrintPairingCode[]
+  printAgents             PosPrintAgent[]
+  printJobs               PosPrintJob[]
+  printDocuments          PosPrintDocument[]
+  hardwareDevices         PosHardwareDevice[]
+  approvalRequests        PosApprovalRequest[]
+  devices                 PosDevice[]
+  restaurantMenuFavorites RestaurantRegisterFavorite[]
 
   @@unique([companyId, code])
   @@unique([companyId, claimedDeviceId])
@@ -1951,9 +1965,17 @@ model PharmacyPatient {
   companyId               String                           @map("company_id") @db.Char(24)
   registerId              String                           @map("register_id") @db.Char(24)
   patientCode             String                           @map("patient_code") @db.VarChar(40)
-  fullName                String                           @map("full_name") @db.VarChar(160)
-  phone                   String?                          @db.VarChar(40)
-  dateOfBirth             DateTime?                        @map("date_of_birth") @db.Date
+  fullName                String                           @map("full_name") @db.Text
+  phone                   String?                          @db.Text
+  dateOfBirth             String?                          @map("date_of_birth") @db.Text
+  fullNameLookup          String                           @map("full_name_lookup") @db.Char(64)
+  fullNameSearchTokens    String[]                         @default([]) @map("full_name_search_tokens")
+  phoneLookup             String?                          @map("phone_lookup") @db.Char(64)
+  phoneSearchTokens       String[]                         @default([]) @map("phone_search_tokens")
+  allergies               Json                             @default("[]") @db.JsonB
+  currentMedications      Json                             @default("[]") @map("current_medications") @db.JsonB
+  allergyHistoryStatus    String                           @default("UNKNOWN") @map("allergy_history_status") @db.VarChar(24)
+  medicationHistoryStatus String                           @default("UNKNOWN") @map("medication_history_status") @db.VarChar(24)
   createdById             String                           @map("created_by_id") @db.Char(24)
   createdAt               DateTime                         @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt               DateTime                         @updatedAt @map("updated_at") @db.Timestamptz(3)
@@ -1965,8 +1987,10 @@ model PharmacyPatient {
   insuranceClaims         PharmacyInsuranceClaim[]
 
   @@unique([companyId, registerId, patientCode])
-  @@index([companyId, registerId, fullName])
-  @@index([companyId, registerId, phone])
+  @@index([companyId, registerId, fullNameLookup])
+  @@index([companyId, registerId, phoneLookup])
+  @@index([fullNameSearchTokens], type: Gin, map: "pharmacy_patients_full_name_search_tokens_gin_idx")
+  @@index([phoneSearchTokens], type: Gin, map: "pharmacy_patients_phone_search_tokens_gin_idx")
   @@map("pharmacy_patients")
 }
 
@@ -1980,6 +2004,7 @@ model PharmacyInsuranceProvider {
   email                    String?                          @db.VarChar(160)
   submissionInstructions   String?                          @map("submission_instructions") @db.VarChar(1000)
   requiresPreauthorization Boolean                          @default(false) @map("requires_preauthorization")
+  enforceFormulary         Boolean                          @default(false) @map("enforce_formulary")
   isActive                 Boolean                          @default(true) @map("is_active")
   createdById              String                           @map("created_by_id") @db.Char(24)
   createdAt                DateTime                         @default(now()) @map("created_at") @db.Timestamptz(3)
@@ -1989,10 +2014,65 @@ model PharmacyInsuranceProvider {
   eligibilities            PharmacyInsuranceEligibility[]
   authorizations           PharmacyInsuranceAuthorization[]
   claims                   PharmacyInsuranceClaim[]
+  formularyItems           PharmacyInsuranceFormularyItem[]
 
   @@unique([companyId, code])
   @@index([companyId, isActive, name])
   @@map("pharmacy_insurance_providers")
+}
+
+/// Pharmacy-specific credentials and commercial configuration for one company branch.
+model PharmacyBranchProfile {
+  id                         String    @id @db.Char(24)
+  companyId                  String    @map("company_id") @db.Char(24)
+  branchId                   String    @unique @map("branch_id") @db.Char(24)
+  pharmacyLicenseNumber      String    @default("") @map("pharmacy_license_number") @db.VarChar(80)
+  licenseIssuer              String    @default("") @map("license_issuer") @db.VarChar(120)
+  licenseExpiry              DateTime? @map("license_expiry") @db.Date
+  premisesPermit             String    @default("") @map("premises_permit") @db.VarChar(120)
+  responsiblePharmacistName  String    @default("") @map("responsible_pharmacist_name") @db.VarChar(120)
+  responsiblePharmacistId    String?   @map("responsible_pharmacist_id") @db.Char(24)
+  controlledMedicineAuthorized Boolean @default(false) @map("controlled_medicine_authorized")
+  insurerProviderIds         String[]  @default([]) @map("insurer_provider_ids")
+  priceListId                String?   @map("price_list_id") @db.Char(24)
+  reviewStatus               String    @default("draft") @map("review_status") @db.VarChar(16)
+  updatedById                String?   @map("updated_by_id") @db.Char(24)
+  createdAt                  DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                  DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  company                    Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  branch                     Warehouse @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  priceList                  PriceList? @relation(fields: [priceListId], references: [id], onDelete: SetNull)
+
+  @@unique([companyId, branchId])
+  @@index([companyId, reviewStatus])
+  @@index([companyId, priceListId])
+  @@map("pharmacy_branch_profiles")
+}
+
+/// Insurer-specific medicine coverage and reimbursable base-unit price.
+model PharmacyInsuranceFormularyItem {
+  id                     String                    @id @db.Char(24)
+  companyId              String                    @map("company_id") @db.Char(24)
+  providerId             String                    @map("provider_id") @db.Char(24)
+  productId              String                    @map("product_id") @db.Char(24)
+  isCovered              Boolean                   @default(true) @map("is_covered")
+  reimbursableUnitPrice  Decimal                   @map("reimbursable_unit_price") @db.Decimal(19, 4)
+  requiresAuthorization  Boolean                   @default(false) @map("requires_authorization")
+  maxQuantityPerClaim    Decimal?                  @map("max_quantity_per_claim") @db.Decimal(19, 4)
+  effectiveFrom          DateTime?                 @map("effective_from") @db.Date
+  effectiveTo            DateTime?                 @map("effective_to") @db.Date
+  isActive               Boolean                   @default(true) @map("is_active")
+  updatedById            String                    @map("updated_by_id") @db.Char(24)
+  createdAt              DateTime                  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt              DateTime                  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  company                Company                   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  provider               PharmacyInsuranceProvider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  product                Product                   @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([providerId, productId])
+  @@index([companyId, providerId, isActive])
+  @@index([companyId, productId, isActive])
+  @@map("pharmacy_insurance_formulary_items")
 }
 
 model PharmacyInsuranceMember {
@@ -2042,6 +2122,7 @@ model PharmacyInsuranceEligibility {
   checkedById       String                           @map("checked_by_id") @db.Char(24)
   checkedAt         DateTime                         @default(now()) @map("checked_at") @db.Timestamptz(3)
   validUntil        DateTime?                        @map("valid_until") @db.Timestamptz(3)
+  formularySnapshot Json?                            @map("formulary_snapshot")
   company           Company                          @relation(fields: [companyId], references: [id], onDelete: Cascade)
   provider          PharmacyInsuranceProvider        @relation(fields: [providerId], references: [id], onDelete: Restrict)
   member            PharmacyInsuranceMember          @relation(fields: [memberId], references: [id], onDelete: Restrict)
@@ -2230,11 +2311,53 @@ model PharmacyPrescription {
   lines              PharmacyPrescriptionLine[]
   fills              PharmacyPrescriptionFill[]
   dispenses          PharmacyDispense[]
+  scan               PharmacyPrescriptionScan?
 
   @@unique([companyId, registerId, prescriptionNumber])
+  @@unique([companyId, registerId, id])
   @@index([companyId, registerId, status, createdAt(sort: Desc)])
   @@index([companyId, patientId, createdAt(sort: Desc)])
   @@map("pharmacy_prescriptions")
+}
+
+model PharmacyRegisteredPharmacist {
+  id                 String    @id @db.Char(24)
+  companyId          String    @map("company_id") @db.Char(24)
+  userId             String    @map("user_id") @db.Char(24)
+  registrationNumber String    @map("registration_number") @db.VarChar(80)
+  licenseExpiresAt   DateTime  @map("license_expires_at") @db.Date
+  verifiedAt         DateTime? @map("verified_at") @db.Timestamptz(3)
+  verifiedById       String?   @map("verified_by_id") @db.Char(24)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  company            Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user               User      @relation("PharmacyRegisteredPharmacistUser", fields: [userId], references: [id], onDelete: Cascade)
+  verifiedBy         User?     @relation("PharmacyRegisteredPharmacistVerifiedBy", fields: [verifiedById], references: [id], onDelete: SetNull)
+
+  @@unique([companyId, userId])
+  @@unique([companyId, registrationNumber])
+  @@index([companyId, verifiedAt, licenseExpiresAt])
+  @@map("pharmacy_registered_pharmacists")
+}
+
+model PharmacyPrescriptionScan {
+  prescriptionId String               @id @map("prescription_id") @db.Char(24)
+  companyId      String               @map("company_id") @db.Char(24)
+  registerId     String               @map("register_id") @db.Char(24)
+  fileName       String               @map("file_name") @db.VarChar(180)
+  mimeType       String               @map("mime_type") @db.VarChar(80)
+  fileSize       Int                  @map("file_size")
+  sha256         String               @db.Char(64)
+  content        Bytes                @db.ByteA
+  uploadedById   String               @map("uploaded_by_id") @db.Char(24)
+  uploadedAt     DateTime             @default(now()) @map("uploaded_at") @db.Timestamptz(3)
+  company        Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  prescription   PharmacyPrescription @relation(fields: [companyId, registerId, prescriptionId], references: [companyId, registerId, id], onDelete: Cascade)
+  uploadedBy     User                 @relation("PharmacyPrescriptionScanUploadedBy", fields: [uploadedById], references: [id], onDelete: Restrict)
+
+  @@unique([companyId, registerId, prescriptionId])
+  @@index([companyId, registerId, uploadedAt(sort: Desc)])
+  @@map("pharmacy_prescription_scans")
 }
 
 model PharmacyPrescriptionLine {
@@ -2245,6 +2368,7 @@ model PharmacyPrescriptionLine {
   genericName         String                 @map("generic_name") @db.VarChar(180)
   strength            String                 @db.VarChar(80)
   dosageForm          String                 @map("dosage_form") @db.VarChar(48)
+  activeIngredients   Json                   @default("[]") @map("active_ingredients") @db.JsonB
   prescriptionStatus  String                 @map("prescription_status") @db.VarChar(24)
   controlled          Boolean                @default(false)
   prescribedQuantity  Decimal                @map("prescribed_quantity") @db.Decimal(19, 4)
@@ -2267,6 +2391,10 @@ model PharmacyPrescriptionFill {
   reviewedById   String?                @map("reviewed_by_id") @db.Char(24)
   reviewedAt     DateTime?              @map("reviewed_at") @db.Timestamptz(3)
   reviewNote     String?                @map("review_note") @db.VarChar(500)
+  safetyCheckHash String?               @map("safety_check_hash") @db.Char(64)
+  safetyAcknowledgedAt DateTime?        @map("safety_acknowledged_at") @db.Timestamptz(3)
+  safetyAcknowledgedById String?        @map("safety_acknowledged_by_id") @db.Char(24)
+  safetyAcknowledgement String?         @map("safety_acknowledgement") @db.VarChar(500)
   heldById       String?                @map("held_by_id") @db.Char(24)
   heldAt         DateTime?              @map("held_at") @db.Timestamptz(3)
   holdReason     String?                @map("hold_reason") @db.VarChar(500)
@@ -2282,6 +2410,29 @@ model PharmacyPrescriptionFill {
   @@unique([prescriptionId, fillNumber])
   @@index([companyId, registerId, status, createdAt(sort: Desc)])
   @@map("pharmacy_prescription_fills")
+}
+
+model PharmacyDrugInteractionRule {
+  id                    String   @id @db.Char(24)
+  companyId             String   @map("company_id") @db.Char(24)
+  ingredientA           String   @map("ingredient_a") @db.VarChar(160)
+  ingredientAKey        String   @map("ingredient_a_key") @db.VarChar(180)
+  ingredientB           String   @map("ingredient_b") @db.VarChar(160)
+  ingredientBKey        String   @map("ingredient_b_key") @db.VarChar(180)
+  severity              String   @db.VarChar(24)
+  description           String   @db.VarChar(500)
+  recommendedAction     String   @map("recommended_action") @db.VarChar(500)
+  sourceReference       String   @map("source_reference") @db.VarChar(500)
+  isActive              Boolean  @default(true) @map("is_active")
+  createdById           String   @map("created_by_id") @db.Char(24)
+  updatedById           String?  @map("updated_by_id") @db.Char(24)
+  createdAt             DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  company               Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, ingredientAKey, ingredientBKey])
+  @@index([companyId, isActive, severity])
+  @@map("pharmacy_drug_interaction_rules")
 }
 
 model PharmacyDispense {
@@ -2322,6 +2473,40 @@ model PharmacyDispenseLine {
   @@index([fillId])
   @@index([prescriptionLineId])
   @@map("pharmacy_dispense_lines")
+}
+
+/// Immutable receipt, opening, adjustment, and dispense entries for controlled
+/// medicines. Balances are scoped by tenant, warehouse, and product.
+model PharmacyControlledLedgerEntry {
+  id                    String   @id @db.Char(24)
+  companyId             String   @map("company_id") @db.Char(24)
+  registerId            String?  @map("register_id") @db.Char(24)
+  warehouseId           String   @map("warehouse_id") @db.Char(24)
+  productId             String   @map("product_id") @db.Char(24)
+  movementType          String   @map("movement_type") @db.VarChar(16)
+  quantity              Decimal  @db.Decimal(19, 4)
+  balanceAfter          Decimal  @map("balance_after") @db.Decimal(19, 4)
+  sourceKey             String?  @unique @map("source_key") @db.VarChar(100)
+  batchNo               String?  @map("batch_no") @db.VarChar(120)
+  prescriptionId       String?  @map("prescription_id") @db.Char(24)
+  prescriptionNumber   String?  @map("prescription_number") @db.VarChar(80)
+  prescriptionLineId   String?  @map("prescription_line_id") @db.Char(24)
+  patientName          String?  @map("patient_name") @db.VarChar(160)
+  patientCode          String?  @map("patient_code") @db.VarChar(40)
+  prescriberName       String?  @map("prescriber_name") @db.VarChar(160)
+  prescriberLicense    String?  @map("prescriber_license") @db.VarChar(80)
+  controlledReference  String?  @map("controlled_reference") @db.VarChar(120)
+  reason                String?  @db.VarChar(500)
+  recordedById          String?  @map("recorded_by_id") @db.Char(24)
+  occurredAt            DateTime @default(now()) @map("occurred_at") @db.Timestamptz(3)
+  createdAt             DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  company               Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  product               Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@index([companyId, warehouseId, productId, createdAt(sort: Desc)])
+  @@index([companyId, registerId, createdAt(sort: Desc)])
+  @@index([companyId, movementType, occurredAt(sort: Desc)])
+  @@map("pharmacy_controlled_ledger_entries")
 }
 
 model PosAuditCheckpoint {
@@ -2922,46 +3107,135 @@ model Category {
 }
 
 model RestaurantMenuCategory {
-  id           String   @id @db.Char(24)
-  companyId    String   @map("company_id") @db.Char(24)
-  categoryId   String   @map("category_id") @db.Char(24)
-  isEnabled    Boolean  @default(true) @map("is_enabled")
-  displayOrder Int      @default(0) @map("display_order")
-  gridColumns  Int      @default(4) @map("grid_columns")
-  buttonColor  String?  @map("button_color") @db.VarChar(24)
-  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  id           String               @id @db.Char(24)
+  companyId    String               @map("company_id") @db.Char(24)
+  name         String               @db.VarChar(120)
+  isEnabled    Boolean              @default(true) @map("is_enabled")
+  displayOrder Int                  @default(0) @map("display_order")
+  gridColumns  Int                  @default(4) @map("grid_columns")
+  buttonColor  String?              @map("button_color") @db.VarChar(24)
+  createdAt    DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime             @updatedAt @map("updated_at") @db.Timestamptz(3)
+  menuItems    RestaurantMenuItem[]
 
   @@unique([companyId, id], map: "restaurant_menu_categories_company_id_id_key")
-  @@unique([companyId, categoryId], map: "restaurant_menu_categories_company_category_key")
   @@index([companyId, isEnabled, displayOrder], map: "restaurant_menu_categories_company_enabled_order_idx")
   @@map("restaurant_menu_categories")
 }
 
 model RestaurantMenuItem {
-  id                  String   @id @db.Char(24)
-  companyId           String   @map("company_id") @db.Char(24)
-  productId           String   @unique(map: "restaurant_menu_items_product_id_key") @map("product_id") @db.Char(24)
-  menuName            String?  @map("menu_name") @db.VarChar(180)
-  menuDescription     String?  @map("menu_description")
-  station             String   @default("kitchen") @db.VarChar(16)
-  stockMode           String   @default("none") @map("stock_mode") @db.VarChar(16)
-  isAvailable         Boolean  @default(true) @map("is_available")
-  displayOrder        Int      @default(0) @map("display_order")
-  measureName         String?  @map("measure_name") @db.VarChar(32)
-  measuresPerBottle   Decimal? @map("measures_per_bottle") @db.Decimal(10, 4)
-  barStockProductId   String?  @map("bar_stock_product_id") @db.Char(24)
-  barPurchaseUnitCode String?  @map("bar_purchase_unit_code") @db.VarChar(24)
-  barServingVolume    Decimal? @map("bar_serving_volume") @db.Decimal(19, 6)
-  barServingUnit      String?  @map("bar_serving_unit") @db.VarChar(32)
-  serviceChargeExempt Boolean  @default(false) @map("service_charge_exempt")
-  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  id                       String                       @id @db.Char(24)
+  companyId                String                       @map("company_id") @db.Char(24)
+  productId                String                       @unique(map: "restaurant_menu_items_product_id_key") @map("product_id") @db.Char(24)
+  restaurantMenuCategoryId String                       @map("restaurant_menu_category_id") @db.Char(24)
+  restaurantMenuCategory   RestaurantMenuCategory       @relation(fields: [companyId, restaurantMenuCategoryId], references: [companyId, id], onDelete: Restrict)
+  registerFavorites        RestaurantRegisterFavorite[]
+  restaurantPrice          Decimal?                     @map("restaurant_price") @db.Decimal(19, 4)
+  restaurantTaxRateId      String?                      @map("restaurant_tax_rate_id") @db.Char(24)
+  restaurantTaxRate        TaxRate?                     @relation(fields: [restaurantTaxRateId], references: [id], onDelete: SetNull)
+  classification           String?                      @db.VarChar(8)
+  menuName                 String?                      @map("menu_name") @db.VarChar(180)
+  menuDescription          String?                      @map("menu_description")
+  station                  String                       @default("kitchen") @db.VarChar(16)
+  prepTimeMinutes          Int?                         @map("prep_time_minutes")
+  stockMode                String                       @default("none") @map("stock_mode") @db.VarChar(16)
+  isAvailable              Boolean                      @default(true) @map("is_available")
+  displayOrder             Int                          @default(0) @map("display_order")
+  measureName              String?                      @map("measure_name") @db.VarChar(32)
+  measuresPerBottle        Decimal?                     @map("measures_per_bottle") @db.Decimal(10, 4)
+  barStockProductId        String?                      @map("bar_stock_product_id") @db.Char(24)
+  barPurchaseUnitCode      String?                      @map("bar_purchase_unit_code") @db.VarChar(24)
+  barServingVolume         Decimal?                     @map("bar_serving_volume") @db.Decimal(19, 6)
+  barServingUnit           String?                      @map("bar_serving_unit") @db.VarChar(32)
+  serviceChargeExempt      Boolean                      @default(false) @map("service_charge_exempt")
+  createdAt                DateTime                     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                DateTime                     @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@unique([companyId, id], map: "restaurant_menu_items_company_id_id_key")
   @@unique([companyId, productId], map: "restaurant_menu_items_company_product_id_key")
+  @@index([companyId, restaurantMenuCategoryId, displayOrder], map: "restaurant_menu_items_company_menu_category_order_idx")
   @@index([companyId, isAvailable, displayOrder], map: "restaurant_menu_items_company_available_order_idx")
   @@map("restaurant_menu_items")
+}
+
+model RestaurantRegisterFavorite {
+  id          String             @id @db.Char(24)
+  companyId   String             @map("company_id") @db.Char(24)
+  registerId  String             @map("register_id") @db.Char(24)
+  menuItemId  String             @map("menu_item_id") @db.Char(24)
+  createdById String?            @map("created_by_id") @db.Char(24)
+  createdAt   DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  register    PosRegister        @relation(fields: [registerId], references: [id], onDelete: Cascade)
+  menuItem    RestaurantMenuItem @relation(fields: [companyId, menuItemId], references: [companyId, id], onDelete: Cascade)
+
+  @@unique([companyId, registerId, menuItemId], map: "restaurant_register_favorites_company_register_item_key")
+  @@index([companyId, registerId], map: "restaurant_register_favorites_company_register_idx")
+  @@map("restaurant_register_favorites")
+}
+
+model RestaurantMenuVariant {
+  id           String   @id @db.Char(24)
+  companyId    String   @map("company_id") @db.Char(24)
+  menuItemId   String   @map("menu_item_id") @db.Char(24)
+  name         String   @db.VarChar(120)
+  price        Decimal  @db.Decimal(19, 4)
+  displayOrder Int      @default(0) @map("display_order")
+  isAvailable  Boolean  @default(true) @map("is_available")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([companyId, id], map: "restaurant_menu_variants_company_id_id_key")
+  @@unique([companyId, menuItemId, name], map: "restaurant_menu_variants_company_item_name_key")
+  @@index([companyId, menuItemId, isAvailable, displayOrder], map: "restaurant_menu_variants_company_item_available_order_idx")
+  @@map("restaurant_menu_variants")
+}
+
+model RestaurantMenuVariantRecipeIngredient {
+  id        String   @id @db.Char(24)
+  companyId String   @map("company_id") @db.Char(24)
+  variantId String   @map("variant_id") @db.Char(24)
+  productId String   @map("product_id") @db.Char(24)
+  quantity  Decimal  @db.Decimal(19, 6)
+  unitCode  String   @map("unit_code") @db.VarChar(24)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([companyId, variantId, productId], map: "restaurant_variant_recipes_company_variant_product_key")
+  @@index([companyId, productId], map: "restaurant_variant_recipes_company_product_idx")
+  @@map("restaurant_menu_variant_recipe_ingredients")
+}
+
+model RestaurantMenuComboGroup {
+  id            String   @id @db.Char(24)
+  companyId     String   @map("company_id") @db.Char(24)
+  menuItemId    String   @map("menu_item_id") @db.Char(24)
+  name          String   @db.VarChar(120)
+  minSelections Int      @default(1) @map("min_selections")
+  maxSelections Int      @default(1) @map("max_selections")
+  displayOrder  Int      @default(0) @map("display_order")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([companyId, id], map: "restaurant_menu_combo_groups_company_id_id_key")
+  @@unique([companyId, menuItemId, name], map: "restaurant_menu_combo_groups_company_item_name_key")
+  @@index([companyId, menuItemId, displayOrder], map: "restaurant_menu_combo_groups_company_item_order_idx")
+  @@map("restaurant_menu_combo_groups")
+}
+
+model RestaurantMenuComboOption {
+  id                  String   @id @db.Char(24)
+  companyId           String   @map("company_id") @db.Char(24)
+  groupId             String   @map("group_id") @db.Char(24)
+  componentMenuItemId String   @map("component_menu_item_id") @db.Char(24)
+  quantity            Decimal  @default(1) @db.Decimal(10, 4)
+  displayOrder        Int      @default(0) @map("display_order")
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([companyId, id], map: "restaurant_menu_combo_options_company_id_id_key")
+  @@unique([companyId, groupId, componentMenuItemId], map: "restaurant_menu_combo_options_company_group_item_key")
+  @@index([companyId, componentMenuItemId], map: "restaurant_menu_combo_options_company_component_idx")
+  @@map("restaurant_menu_combo_options")
 }
 
 model RestaurantRecipeIngredient {
@@ -3001,12 +3275,31 @@ model RestaurantHappyHourPromotion {
 
 model RestaurantInventorySettings {
   companyId                 String   @id @map("company_id") @db.Char(24)
-  recipeShortageMode        String   @default("warn") @map("recipe_shortage_mode") @db.VarChar(16)
+  recipeShortageMode        String   @default("block") @map("recipe_shortage_mode") @db.VarChar(16)
+  unclassifiedItemMode      String   @default("warn") @map("unclassified_item_mode") @db.VarChar(8)
   stationWarehouseOverrides Json     @default("{}") @map("station_warehouse_overrides")
   updatedById               String?  @map("updated_by_id") @db.Char(24)
   updatedAt                 DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@map("restaurant_inventory_settings")
+}
+
+model RestaurantTaxOverrideIssue {
+  id                 String   @id @db.Char(24)
+  companyId          String   @map("company_id") @db.Char(24)
+  menuItemId         String?  @map("menu_item_id") @db.Char(24)
+  productId          String   @map("product_id") @db.Char(24)
+  requestedTaxRateId String   @map("requested_tax_rate_id") @db.Char(24)
+  productTaxCode     String?  @map("product_tax_code") @db.VarChar(16)
+  productTaxRate     Decimal? @map("product_tax_rate") @db.Decimal(9, 4)
+  requestedTaxCode   String   @map("requested_tax_code") @db.VarChar(16)
+  requestedTaxRate   Decimal  @map("requested_tax_rate") @db.Decimal(9, 4)
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  company            Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, createdAt(sort: Desc)])
+  @@index([companyId, productId, createdAt(sort: Desc)])
+  @@map("restaurant_tax_override_issues")
 }
 
 model RestaurantStockCommitment {
@@ -3029,7 +3322,7 @@ model RestaurantStockCommitment {
   voidedAt           DateTime? @map("voided_at") @db.Timestamptz(3)
   voidDecision       String?   @map("void_decision") @db.VarChar(16)
 
-  @@unique([companyId, orderItemId, productId, warehouseId], map: "restaurant_stock_commitments_company_item_product_warehouse_key")
+  @@unique([companyId, orderItemId, productId, warehouseId, sourceType], map: "restaurant_stock_commitments_item_product_wh_source_key")
   @@index([companyId, productId, warehouseId, status], map: "restaurant_stock_commitments_available_idx")
   @@index([companyId, orderId, status], map: "restaurant_stock_commitments_order_status_idx")
   @@map("restaurant_stock_commitments")
@@ -3070,6 +3363,23 @@ model RestaurantModifierOption {
   @@map("restaurant_modifier_options")
 }
 
+model RestaurantModifierStockEffect {
+  id               String   @id @db.Char(24)
+  companyId        String   @map("company_id") @db.Char(24)
+  modifierOptionId String   @map("modifier_option_id") @db.Char(24)
+  productId        String   @map("product_id") @db.Char(24)
+  effectType       String   @map("effect_type") @db.VarChar(8)
+  quantity         Decimal  @db.Decimal(19, 6)
+  unitCode         String   @map("unit_code") @db.VarChar(24)
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([companyId, modifierOptionId, productId, effectType], map: "restaurant_modifier_stock_effects_option_product_effect_key")
+  @@index([companyId, modifierOptionId], map: "restaurant_modifier_stock_effects_option_idx")
+  @@index([companyId, productId], map: "restaurant_modifier_stock_effects_product_idx")
+  @@map("restaurant_modifier_stock_effects")
+}
+
 model RestaurantMenuItemModifierGroup {
   id              String   @id @db.Char(24)
   companyId       String   @map("company_id") @db.Char(24)
@@ -3081,6 +3391,21 @@ model RestaurantMenuItemModifierGroup {
   @@unique([companyId, menuItemId, modifierGroupId], map: "restaurant_menu_item_modifier_groups_company_item_group_key")
   @@index([companyId, menuItemId, displayOrder], map: "restaurant_menu_item_modifier_groups_company_item_order_idx")
   @@map("restaurant_menu_item_modifier_groups")
+}
+
+model RestaurantCourse {
+  id           String   @id @db.Char(24)
+  companyId    String   @map("company_id") @db.Char(24)
+  name         String   @db.VarChar(80)
+  displayOrder Int      @default(0) @map("display_order")
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([companyId, id], map: "restaurant_courses_company_id_id_key")
+  @@unique([companyId, name], map: "restaurant_courses_company_name_key")
+  @@index([companyId, isActive, displayOrder], map: "restaurant_courses_company_active_order_idx")
+  @@map("restaurant_courses")
 }
 
 model RestaurantFloorArea {
@@ -3099,20 +3424,21 @@ model RestaurantFloorArea {
 }
 
 model RestaurantTable {
-  id                String   @id @db.Char(24)
-  companyId         String   @map("company_id") @db.Char(24)
-  areaId            String   @map("area_id") @db.Char(24)
-  name              String   @db.VarChar(40)
-  capacity          Int      @default(4)
-  displayOrder      Int      @default(0) @map("display_order")
-  color             String?  @db.VarChar(24)
-  state             String   @default("free") @db.VarChar(24)
-  guestCount        Int      @default(0) @map("guest_count")
-  version           Int      @default(1)
-  mergedIntoTableId String?  @map("merged_into_table_id") @db.Char(24)
-  lastChangedById   String?  @map("last_changed_by_id") @db.Char(24)
-  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  id                String                  @id @db.Char(24)
+  companyId         String                  @map("company_id") @db.Char(24)
+  areaId            String                  @map("area_id") @db.Char(24)
+  name              String                  @db.VarChar(40)
+  capacity          Int                     @default(4)
+  displayOrder      Int                     @default(0) @map("display_order")
+  color             String?                 @db.VarChar(24)
+  state             String                  @default("free") @db.VarChar(24)
+  guestCount        Int                     @default(0) @map("guest_count")
+  version           Int                     @default(1)
+  mergedIntoTableId String?                 @map("merged_into_table_id") @db.Char(24)
+  lastChangedById   String?                 @map("last_changed_by_id") @db.Char(24)
+  createdAt         DateTime                @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime                @updatedAt @map("updated_at") @db.Timestamptz(3)
+  reservations      RestaurantReservation[]
 
   @@unique([companyId, id], map: "restaurant_tables_company_id_id_key")
   @@unique([companyId, areaId, name], map: "restaurant_tables_company_area_name_key")
@@ -3121,20 +3447,46 @@ model RestaurantTable {
   @@map("restaurant_tables")
 }
 
+model RestaurantReservation {
+  id            String          @id @db.Char(24)
+  companyId     String          @map("company_id") @db.Char(24)
+  tableId       String          @map("table_id") @db.Char(24)
+  guestName     String          @map("guest_name") @db.VarChar(120)
+  guestPhone    String          @map("guest_phone") @db.VarChar(32)
+  guestCount    Int             @map("guest_count")
+  startsAt      DateTime        @map("starts_at") @db.Timestamptz(3)
+  endsAt        DateTime        @map("ends_at") @db.Timestamptz(3)
+  status        String          @default("reserved") @db.VarChar(16)
+  seatedOrderId String?         @map("seated_order_id") @db.Char(24)
+  createdById   String          @map("created_by_id") @db.Char(24)
+  createdAt     DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
+  table         RestaurantTable @relation(fields: [companyId, tableId], references: [companyId, id], onDelete: Restrict)
+
+  @@unique([companyId, id], map: "restaurant_reservations_company_id_id_key")
+  @@index([companyId, tableId, status, startsAt], map: "restaurant_reservations_company_table_status_start_idx")
+  @@index([companyId, status, endsAt], map: "restaurant_reservations_company_status_end_idx")
+  @@map("restaurant_reservations")
+}
+
 model RestaurantOrder {
-  id         String   @id @db.Char(24)
-  companyId  String   @map("company_id") @db.Char(24)
-  registerId String   @map("register_id") @db.Char(24)
-  tableId    String?  @map("table_id") @db.Char(24)
-  status     String   @default("open") @db.VarChar(20)
-  version    Int      @default(1)
-  guestCount Int      @default(1) @map("guest_count")
-  openedById String   @map("opened_by_id") @db.Char(24)
-  waiterId   String?  @map("waiter_id") @db.Char(24)
-  openedAt   DateTime @default(now()) @map("opened_at") @db.Timestamptz(3)
-  updatedAt  DateTime @map("updated_at") @db.Timestamptz(3)
-  orderKind  String   @default("dining") @map("order_kind") @db.VarChar(16)
-  tabName    String?  @map("tab_name") @db.VarChar(120)
+  id                String   @id @db.Char(24)
+  companyId         String   @map("company_id") @db.Char(24)
+  registerId        String   @map("register_id") @db.Char(24)
+  tableId           String?  @map("table_id") @db.Char(24)
+  status            String   @default("open") @db.VarChar(20)
+  version           Int      @default(1)
+  guestCount        Int      @default(1) @map("guest_count")
+  openedById        String   @map("opened_by_id") @db.Char(24)
+  waiterId          String?  @map("waiter_id") @db.Char(24)
+  openedAt          DateTime @default(now()) @map("opened_at") @db.Timestamptz(3)
+  updatedAt         DateTime @map("updated_at") @db.Timestamptz(3)
+  orderKind         String   @default("dining") @map("order_kind") @db.VarChar(16)
+  tabName           String?  @map("tab_name") @db.VarChar(120)
+  customerName      String?  @map("customer_name") @db.VarChar(120)
+  customerPhone     String?  @map("customer_phone") @db.VarChar(32)
+  deliveryAddress   String?  @map("delivery_address")
+  mergedIntoOrderId String?  @map("merged_into_order_id") @db.Char(24)
 
   @@unique([companyId, id])
   @@index([companyId, orderKind, status, openedAt], map: "restaurant_orders_company_kind_status_opened_idx")
@@ -3354,6 +3706,8 @@ model Warehouse {
   salesOrderLines         SalesOrderLine[]
   stockAudits             StockAudit[]
   stockBatches            StockBatch[]
+  pharmacyColdStorageUnits PharmacyColdStorageUnit[]
+  pharmacyBranchProfile    PharmacyBranchProfile?
   stockLevels             StockLevel[]
   stockMovements          StockMovement[]
   stockSerialNumbers      StockSerialNumber[]
@@ -3363,6 +3717,7 @@ model Warehouse {
   company                 Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
 
   @@unique([companyId, code])
+  @@unique([companyId, id], map: "warehouses_company_id_id_key")
   @@index([companyId])
   @@index([companyId, priceListId])
   @@index([companyId, isActive])
@@ -3382,6 +3737,7 @@ model PriceList {
   company     Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
   items       PriceListItem[]
   warehouses  Warehouse[]
+  pharmacyBranchProfiles PharmacyBranchProfile[]
 
   @@unique([companyId, name])
   @@index([companyId, isActive])
@@ -3662,6 +4018,8 @@ model Product {
   stockSerialNumbers    StockSerialNumber[]
   transferLines         StockTransferLine[]
   priceListItems        PriceListItem[]
+  pharmacyControlledLedgerEntries PharmacyControlledLedgerEntry[]
+  pharmacyInsuranceFormularyItems PharmacyInsuranceFormularyItem[]
 
   @@unique([companyId, sku])
   @@index([companyId])
@@ -3749,26 +4107,27 @@ model Tax {
 }
 
 model TaxRate {
-  id                String           @id @db.Char(24)
-  companyId         String           @map("company_id") @db.Char(24)
-  name              String
-  code              String
-  ratePct           Float            @map("rate_pct")
-  type              TaxRateType
-  inputAccountId    String           @map("input_account_id") @db.Char(24)
-  outputAccountId   String           @map("output_account_id") @db.Char(24)
-  inputAccountCode  String           @map("input_account_code")
-  outputAccountCode String           @map("output_account_code")
-  isActive          Boolean          @default(true) @map("is_active")
-  effectiveFrom     DateTime         @map("effective_from") @db.Timestamptz(3)
-  effectiveTo       DateTime?        @map("effective_to") @db.Timestamptz(3)
-  createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt         DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
-  company           Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  inputAccount      ChartOfAccount   @relation("TaxRateInputAccount", fields: [inputAccountId], references: [id])
-  outputAccount     ChartOfAccount   @relation("TaxRateOutputAccount", fields: [outputAccountId], references: [id])
-  taxTransactions   TaxTransaction[]
-  projects          Project[]        @relation("ProjectTaxRate")
+  id                  String               @id @db.Char(24)
+  companyId           String               @map("company_id") @db.Char(24)
+  name                String
+  code                String
+  ratePct             Float                @map("rate_pct")
+  type                TaxRateType
+  inputAccountId      String               @map("input_account_id") @db.Char(24)
+  outputAccountId     String               @map("output_account_id") @db.Char(24)
+  inputAccountCode    String               @map("input_account_code")
+  outputAccountCode   String               @map("output_account_code")
+  isActive            Boolean              @default(true) @map("is_active")
+  effectiveFrom       DateTime             @map("effective_from") @db.Timestamptz(3)
+  effectiveTo         DateTime?            @map("effective_to") @db.Timestamptz(3)
+  createdAt           DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime             @updatedAt @map("updated_at") @db.Timestamptz(3)
+  company             Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  inputAccount        ChartOfAccount       @relation("TaxRateInputAccount", fields: [inputAccountId], references: [id])
+  outputAccount       ChartOfAccount       @relation("TaxRateOutputAccount", fields: [outputAccountId], references: [id])
+  taxTransactions     TaxTransaction[]
+  projects            Project[]            @relation("ProjectTaxRate")
+  restaurantMenuItems RestaurantMenuItem[]
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -4095,6 +4454,9 @@ model StockAuditLine {
   qtyVariance    String     @default("0") @map("qty_variance")
   unitCost       String     @default("0") @map("unit_cost")
   varianceValue  String     @default("0") @map("variance_value")
+  batchNumber    String?    @map("batch_number")
+  lotNumber      String?    @map("lot_number")
+  expiryDate     DateTime?  @map("expiry_date") @db.Timestamptz(3)
   journalEntryId String?    @map("journal_entry_id") @db.Char(24)
   notes          String?
   createdAt      DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
@@ -4149,11 +4511,13 @@ model StockBatch {
   qtyOnHand        Decimal             @map("qty_on_hand") @db.Decimal(19, 4)
   reservedQuantity Decimal             @default(0) @map("reserved_quantity") @db.Decimal(19, 4)
   unitCost         Decimal             @map("unit_cost") @db.Decimal(19, 6)
+  pharmacyPriceCeiling Decimal?        @map("pharmacy_price_ceiling") @db.Decimal(19, 4)
   manufactureDate  DateTime?           @map("manufacture_date") @db.Timestamptz(3)
   expiryDate       DateTime?           @map("expiry_date") @db.Timestamptz(3)
   lotNumber        String?             @map("lot_number")
   recallStatus     String              @default("active") @map("recall_status") @db.VarChar(16)
   isQuarantined    Boolean             @default(false) @map("is_quarantined")
+  quarantineReason String?             @map("quarantine_reason") @db.VarChar(40)
   notes            String?
   createdAt        DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt        DateTime            @updatedAt @map("updated_at") @db.Timestamptz(3)
@@ -4161,8 +4525,10 @@ model StockBatch {
   product          Product             @relation(fields: [productId], references: [id])
   warehouse        Warehouse           @relation(fields: [warehouseId], references: [id])
   serials          StockSerialNumber[]
+  invoiceAllocations InvoiceLineBatchAllocation[]
 
   @@unique([batchNo, productId, warehouseId])
+  @@unique([companyId, productId, id], map: "stock_batches_company_product_id_key")
   @@index([companyId, productId])
   @@index([companyId, warehouseId])
   @@index([companyId, expiryDate])
@@ -4547,6 +4913,7 @@ model Invoice {
   arAllocations                  ARReceiptAllocation[]
   creditNotes                    CreditNote[]
   lines                          InvoiceLine[]
+  batchAllocations               InvoiceLineBatchAllocation[]
   receiptMetadata                InvoiceReceiptMetadata[]
   ebmReceiptReprints             PosEbmReceiptReprint[]
   posPublicReceiptTokens         PosPublicReceiptToken[]
@@ -4628,8 +4995,10 @@ model InvoiceLine {
   projectId                   String?                      @map("project_id") @db.Char(24)
   qtyCredited                 Decimal                      @default(0) @map("qty_credited") @db.Decimal(19, 4)
   serialNumbers               Json                         @default("[]") @map("serial_numbers")
+  pharmacySalesUnitSnapshot   Json?                        @map("pharmacy_sales_unit_snapshot")
   invoice                     Invoice                      @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
   pharmacyInsuranceClaimLines PharmacyInsuranceClaimLine[]
+  batchAllocations           InvoiceLineBatchAllocation[]
   product                     Product                      @relation(fields: [productId], references: [id])
   warehouse                   Warehouse?                   @relation(fields: [warehouseId], references: [id])
   project                     Project?                     @relation(fields: [projectId], references: [id], onDelete: SetNull)
@@ -4637,7 +5006,87 @@ model InvoiceLine {
   @@index([invoiceId])
   @@index([companyId, productId])
   @@index([companyId, projectId])
+  @@unique([companyId, productId, id], map: "invoice_lines_company_product_id_key")
   @@map("invoice_lines")
+}
+
+/// Immutable lot allocation captured when a tracked batch is sold.
+/// Quantity is recorded in the product's base stock unit.
+model InvoiceLineBatchAllocation {
+  id                 String       @id @db.Char(24)
+  companyId          String       @map("company_id") @db.Char(24)
+  invoiceId          String       @map("invoice_id") @db.Char(24)
+  invoiceLineId      String       @map("invoice_line_id") @db.Char(24)
+  productId          String       @map("product_id") @db.Char(24)
+  stockBatchId       String       @map("stock_batch_id") @db.Char(24)
+  warehouseId        String       @map("warehouse_id") @db.Char(24)
+  batchNoSnapshot    String       @map("batch_no_snapshot") @db.VarChar(120)
+  expiryDateSnapshot DateTime?    @map("expiry_date_snapshot") @db.Timestamptz(3)
+  quantity           Decimal      @db.Decimal(19, 4)
+  unitCostSnapshot   Decimal      @map("unit_cost_snapshot") @db.Decimal(19, 6)
+  createdAt          DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  company            Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  invoice            Invoice      @relation(fields: [companyId, invoiceId], references: [companyId, id], onDelete: Cascade)
+  invoiceLine        InvoiceLine  @relation(fields: [companyId, productId, invoiceLineId], references: [companyId, productId, id], onDelete: Cascade)
+  stockBatch         StockBatch   @relation(fields: [companyId, productId, stockBatchId], references: [companyId, productId, id], onDelete: Restrict)
+
+  @@unique([invoiceLineId, stockBatchId])
+  @@index([companyId, stockBatchId, createdAt(sort: Desc)])
+  @@index([companyId, invoiceId])
+  @@map("invoice_line_batch_allocations")
+}
+
+/// Configured cold storage equipment and its safe operating range.
+model PharmacyColdStorageUnit {
+  id                        String    @id @db.Char(24)
+  companyId                 String    @map("company_id") @db.Char(24)
+  warehouseId               String    @map("warehouse_id") @db.Char(24)
+  code                      String    @db.VarChar(40)
+  name                      String    @db.VarChar(120)
+  minimumTemperatureC       Decimal   @map("minimum_temperature_c") @db.Decimal(5, 2)
+  maximumTemperatureC       Decimal   @map("maximum_temperature_c") @db.Decimal(5, 2)
+  maximumLogIntervalMinutes Int       @default(60) @map("maximum_log_interval_minutes")
+  isActive                  Boolean   @default(true) @map("is_active")
+  status                    String    @default("awaiting_reading") @db.VarChar(24)
+  lastTemperatureC          Decimal?  @map("last_temperature_c") @db.Decimal(5, 2)
+  lastLoggedAt              DateTime? @map("last_logged_at") @db.Timestamptz(3)
+  lastExcursionAt           DateTime? @map("last_excursion_at") @db.Timestamptz(3)
+  lastResolutionAt          DateTime? @map("last_resolution_at") @db.Timestamptz(3)
+  lastResolutionById        String?   @map("last_resolution_by_id") @db.Char(24)
+  lastResolutionReason      String?   @map("last_resolution_reason") @db.VarChar(500)
+  createdById               String    @map("created_by_id") @db.Char(24)
+  updatedById               String?   @map("updated_by_id") @db.Char(24)
+  createdAt                 DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                 DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  company                   Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  warehouse                 Warehouse @relation(fields: [companyId, warehouseId], references: [companyId, id], onDelete: Restrict)
+  temperatureLogs           PharmacyTemperatureLog[]
+
+  @@unique([companyId, id], map: "pharmacy_cold_storage_units_company_id_id_key")
+  @@unique([companyId, warehouseId, code])
+  @@index([companyId, status, isActive])
+  @@map("pharmacy_cold_storage_units")
+}
+
+/// Append-only temperature evidence; an excursion triggers automatic batch quarantine.
+model PharmacyTemperatureLog {
+  id                    String                  @id @db.Char(24)
+  companyId             String                  @map("company_id") @db.Char(24)
+  storageUnitId         String                  @map("storage_unit_id") @db.Char(24)
+  temperatureC          Decimal                 @map("temperature_c") @db.Decimal(5, 2)
+  minimumTemperatureC   Decimal                 @map("minimum_temperature_c") @db.Decimal(5, 2)
+  maximumTemperatureC   Decimal                 @map("maximum_temperature_c") @db.Decimal(5, 2)
+  status                String                  @db.VarChar(16)
+  quarantinedBatchCount Int                     @default(0) @map("quarantined_batch_count")
+  note                  String?                 @db.VarChar(500)
+  recordedById          String                  @map("recorded_by_id") @db.Char(24)
+  recordedAt            DateTime                @default(now()) @map("recorded_at") @db.Timestamptz(3)
+  company               Company                 @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  storageUnit           PharmacyColdStorageUnit @relation(fields: [companyId, storageUnitId], references: [companyId, id], onDelete: Restrict)
+
+  @@index([companyId, storageUnitId, recordedAt(sort: Desc)])
+  @@index([companyId, status, recordedAt(sort: Desc)])
+  @@map("pharmacy_temperature_logs")
 }
 
 model CreditNote {

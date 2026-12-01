@@ -21,7 +21,7 @@ function cursorValue(value) {
   return BigInt(parsed);
 }
 
-async function readProductChanges(companyId, warehouseId, productIds) {
+async function readProductChanges(companyId, warehouseId, productIds, priceListIdOverride = null) {
   const uniqueIds = [...new Set(productIds.map(String))];
   if (!uniqueIds.length) return [];
   const [products, levels, quarantined] = await Promise.all([
@@ -69,7 +69,14 @@ async function readProductChanges(companyId, warehouseId, productIds) {
     String(row.productId),
     Number(row._sum?.qtyOnHand || 0),
   ]));
-  const prices = await getWarehousePriceListPrices(companyId, warehouseId, products.map((product) => product._id));
+  const prices = await getWarehousePriceListPrices(
+    companyId,
+    warehouseId,
+    products.map((product) => product._id),
+    new Date(),
+    priceListIdOverride,
+    Boolean(priceListIdOverride),
+  );
   return products
     .filter((product) => product.isActive)
     .map((product) => {
@@ -150,7 +157,7 @@ async function readSettings(companyId, registerId, tillType) {
   };
 }
 
-async function pullChanges({ companyId, warehouseId, registerId, tillType, cursor: rawCursor }) {
+async function pullChanges({ companyId, warehouseId, registerId, tillType, priceListIdOverride = null, cursor: rawCursor }) {
   const cursor = cursorValue(rawCursor);
   const rows = await dbClient().$queryRawUnsafe(
     `SELECT id, entity_type AS "entityType", entity_id AS "entityId",
@@ -193,8 +200,8 @@ async function pullChanges({ companyId, warehouseId, registerId, tillType, curso
     }
   }
   const [catalog, priceProducts, customers, settings] = await Promise.all([
-    readProductChanges(companyId, warehouseId, catalogIds),
-    readProductChanges(companyId, warehouseId, priceIds),
+    readProductChanges(companyId, warehouseId, catalogIds, priceListIdOverride),
+    readProductChanges(companyId, warehouseId, priceIds, priceListIdOverride),
     readCustomerChanges(companyId, customerIds),
     settingsChanged ? readSettings(companyId, registerId, tillType) : null,
   ]);

@@ -420,10 +420,12 @@ describe('POS print agent Phase 1 foundation', () => {
       receipt: 'a'.repeat(24),
       report: 'role:report',
       a4: null,
+      grill: 'role:grill',
     })).toEqual({
       receipt: 'a'.repeat(24),
       report: 'role:report',
       a4: null,
+      grill: 'role:grill',
     });
     expect(validatePrinterRoles({ a4: 'role:unknown' })).toBeNull();
   });

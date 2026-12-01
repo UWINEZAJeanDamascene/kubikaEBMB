@@ -37,6 +37,18 @@ jest.mock('../services/posOfflineCapabilityService', () => ({
 jest.mock('../services/posOfflineReceiptNumberService', () => ({
   retireUnusedReceiptNumbersForSnapshots: jest.fn().mockResolvedValue(0),
 }));
+jest.mock('../services/posRestaurantOrderService', () => ({
+  openOrder: jest.fn(),
+  addUnsentItems: jest.fn(),
+  sendRound: jest.fn(),
+  updateTicketStatus: jest.fn(),
+  createReservation: jest.fn(),
+  cancelReservation: jest.fn(),
+}));
+jest.mock('../services/posRestaurantBillService', () => ({
+  issueBill: jest.fn(),
+  settleBill: jest.fn(),
+}));
 jest.mock('../services/posAuditService', () => ({
   requestIp: jest.fn(() => '127.0.0.1'),
   writePosAuditLog: jest.fn().mockResolvedValue({}),
@@ -51,12 +63,15 @@ const posCashMovementController = require('../controllers/posCashMovementControl
 const posPaymentsV2Controller = require('../controllers/posPaymentsV2Controller');
 const { reserveOfflineActionUsage, reserveOfflineSaleUsage } = require('../services/posOfflineActionUsageService');
 const { retireUnusedReceiptNumbersForSnapshots } = require('../services/posOfflineReceiptNumberService');
+const restaurantOrderService = require('../services/posRestaurantOrderService');
+const restaurantBillService = require('../services/posRestaurantBillService');
 const { writePosAuditLog } = require('../services/posAuditService');
 const { hasPosPermission } = require('../middleware/posAuthMiddleware');
 const { signOperationEnvelope } = require('../services/posSyncOperationContract');
 const {
   _private,
   push,
+  cancelRestaurantQueue,
   quarantineRevokedPush,
   acknowledgeDeviceWipe,
 } = require('../controllers/posOfflineSyncController');
@@ -106,6 +121,7 @@ describe('POS offline sync operation processing', () => {
 
   beforeEach(() => {
     storedOperation = null;
+    db.$transaction.mockReset().mockImplementation(async (callback) => callback({}));
     db.$queryRawUnsafe.mockReset().mockImplementation(async (sql, ...args) => {
       if (sql.startsWith('INSERT INTO pos_processed_operations')) {
         if (storedOperation) return [];
@@ -186,6 +202,14 @@ describe('POS offline sync operation processing', () => {
     posPaymentsV2Controller.recordCashPayment.mockReset();
     posPaymentsV2Controller.recordManualMobileMoneyPayment.mockReset();
     posPaymentsV2Controller.completeSale.mockReset();
+    restaurantOrderService.openOrder.mockReset();
+    restaurantOrderService.addUnsentItems.mockReset();
+    restaurantOrderService.sendRound.mockReset();
+    restaurantOrderService.updateTicketStatus.mockReset();
+    restaurantOrderService.createReservation.mockReset();
+    restaurantOrderService.cancelReservation.mockReset();
+    restaurantBillService.issueBill.mockReset();
+    restaurantBillService.settleBill.mockReset();
   });
 
   test('holds manager-approved offline actions for review without auto-posting', async () => {
@@ -219,6 +243,69 @@ describe('POS offline sync operation processing', () => {
     }));
   });
 
+  test('cancels only signed linked Restaurant actions with a manager reason', async () => {
+    const tx = {
+      $queryRawUnsafe: jest.fn().mockResolvedValue([{ state: 'needs_review' }]),
+      $executeRawUnsafe: jest.fn().mockResolvedValue(1),
+    };
+    db.$transaction.mockImplementation(async (callback) => callback(tx));
+    const failed = operation({
+      type: 'RESTAURANT_COMMAND',
+      payload: {
+        command: 'ADD_ITEMS',
+        data: { orderId: 'a'.repeat(24), items: [{ menuItemId: 'b'.repeat(24), quantity: 1 }] },
+      },
+    });
+    const response = {
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn().mockReturnThis(),
+    };
+
+    await cancelRestaurantQueue({
+      ...request,
+      body: { operations: [failed], reason: 'Order was checked and duplicate items were not prepared.', cashReconciled: true },
+    }, response, jest.fn());
+
+    expect(response.json).toHaveBeenCalledWith({
+      success: true,
+      data: { cancelledOperationIds: [failed.operationId] },
+    });
+    expect(tx.$executeRawUnsafe).toHaveBeenCalledTimes(2);
+    expect(writePosAuditLog).toHaveBeenCalledWith(expect.objectContaining({
+      event: 'POS_OFFLINE_EXCEPTION_RESOLVED',
+      metadata: expect.objectContaining({
+        action: 'RESTAURANT_OPERATION_CANCELLED',
+        operationIds: [failed.operationId],
+      }),
+    }), tx);
+  });
+
+  test('requires explicit reconciliation before cancelling an offline cash capture', async () => {
+    const failed = operation({
+      type: 'RESTAURANT_COMMAND',
+      payload: {
+        command: 'SETTLE_CASH',
+        data: { orderId: 'a'.repeat(24), billId: 'b'.repeat(24), amount: 1200 },
+      },
+    });
+    const response = {
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn().mockReturnThis(),
+    };
+    const next = jest.fn();
+
+    await cancelRestaurantQueue({
+      ...request,
+      body: { operations: [failed], reason: 'Cash has been reconciled against the drawer.' },
+    }, response, next);
+
+    expect(response.status).toHaveBeenCalledWith(409);
+    expect(response.json).toHaveBeenCalledWith(expect.objectContaining({
+      code: 'POS_SYNC_CASH_RECONCILIATION_REQUIRED',
+    }));
+    expect(next).not.toHaveBeenCalled();
+  });
+
   test('replays the original result after a lost acknowledgment without creating another sale', async () => {
     const signedOperation = operation();
 
@@ -231,6 +318,7 @@ describe('POS offline sync operation processing', () => {
       replayed: false,
       result: { _id: 'invoice-1', referenceNo: 'INV-2026-00001' },
     });
+
     expect(retry).toMatchObject({
       operationId: signedOperation.operationId,
       status: 'synced',
@@ -238,6 +326,124 @@ describe('POS offline sync operation processing', () => {
       result: { _id: 'invoice-1', referenceNo: 'INV-2026-00001' },
     });
     expect(createDirectSale).toHaveBeenCalledTimes(1);
+  });
+
+  test('syncs a Restaurant open-order command using the authenticated cashier and stable client order ID', async () => {
+    restaurantOrderService.openOrder.mockResolvedValue({
+      id: 'a'.repeat(24),
+      version: 1,
+      status: 'open',
+    });
+    const signedOperation = operation({
+      type: 'RESTAURANT_COMMAND',
+      payload: {
+        command: 'OPEN_ORDER',
+        data: { orderKind: 'bar_tab', tabName: 'Patio', offlineOrderId: 'a'.repeat(24) },
+      },
+    });
+
+    const first = await _private.processOperation(request, signedOperation);
+
+    expect(first).toMatchObject({
+      status: 'synced',
+      result: { id: 'a'.repeat(24), status: 'open' },
+    });
+    expect(restaurantOrderService.openOrder).toHaveBeenCalledTimes(1);
+    expect(restaurantOrderService.openOrder).toHaveBeenCalledWith(
+      'company-1',
+      expect.objectContaining({ orderKind: 'bar_tab', offlineOrderId: 'a'.repeat(24) }),
+      expect.objectContaining({ userId: 'pos-cashier-2' }),
+      signedOperation.operationId,
+    );
+  });
+
+  test('rejects a Restaurant offline card tender before bill settlement', async () => {
+    const signedOperation = operation({
+      type: 'RESTAURANT_COMMAND',
+      payload: {
+        command: 'SETTLE_CASH',
+        data: {
+          billId: 'b'.repeat(24),
+          payments: [{ method: 'CARD', amount: 1200 }],
+        },
+      },
+    });
+
+    const result = await _private.processOperation(request, signedOperation);
+
+    expect(result).toMatchObject({
+      status: 'needs_review',
+      error: { code: 'POS_RESTAURANT_OFFLINE_PAYMENT_METHOD_BLOCKED' },
+    });
+    expect(restaurantBillService.settleBill).not.toHaveBeenCalled();
+  });
+
+  test('replays a single cash tender through the shared bill settlement service', async () => {
+    restaurantBillService.settleBill.mockResolvedValue({
+      id: 'b'.repeat(24),
+      status: 'paid',
+    });
+    const signedOperation = operation({
+      type: 'RESTAURANT_COMMAND',
+      payload: {
+        command: 'SETTLE_CASH',
+        data: {
+          billId: 'b'.repeat(24),
+          orderId: 'a'.repeat(24),
+          body: {
+            payments: [{ method: 'CASH', amount: 1200 }],
+            payerNumber: 1,
+          },
+        },
+      },
+    });
+
+    const result = await _private.processOperation(request, signedOperation);
+
+    expect(result).toMatchObject({ status: 'synced', result: { status: 'paid' } });
+    expect(restaurantBillService.settleBill).toHaveBeenCalledWith(
+      'company-1',
+      'b'.repeat(24),
+      expect.objectContaining({
+        body: { payments: [{ method: 'CASH', amount: 1200 }], payerNumber: 1 },
+        headers: expect.objectContaining({ 'idempotency-key': signedOperation.operationId }),
+      }),
+    );
+  });
+
+  test('validates the actual settlement body and rejects multiple offline tenders', async () => {
+    const bodyMismatch = operation({
+      type: 'RESTAURANT_COMMAND',
+      payload: {
+        command: 'SETTLE_CASH',
+        data: {
+          billId: 'b'.repeat(24),
+          payments: [{ method: 'CASH', amount: 1200 }],
+          body: { payments: [{ method: 'CARD', amount: 1200 }] },
+        },
+      },
+    });
+    const multipleTenders = operation({
+      type: 'RESTAURANT_COMMAND',
+      payload: {
+        command: 'SETTLE_CASH',
+        data: {
+          billId: 'b'.repeat(24),
+          body: { payments: [{ method: 'CASH', amount: 600 }, { method: 'CASH', amount: 600 }] },
+        },
+      },
+    });
+
+    await expect(_private.processOperation(request, bodyMismatch)).resolves.toMatchObject({
+      status: 'needs_review',
+      error: { code: 'POS_RESTAURANT_OFFLINE_PAYMENT_METHOD_BLOCKED' },
+    });
+    storedOperation = null;
+    await expect(_private.processOperation(request, multipleTenders)).resolves.toMatchObject({
+      status: 'needs_review',
+      error: { code: 'POS_RESTAURANT_OFFLINE_PAYMENT_METHOD_BLOCKED' },
+    });
+    expect(restaurantBillService.settleBill).not.toHaveBeenCalled();
   });
 
   test.each(['retry_wait', 'processing'])(
@@ -337,6 +543,69 @@ describe('POS offline sync operation processing', () => {
     });
 
     expect(createDirectSale).not.toHaveBeenCalled();
+  });
+
+  test('replays offline reservation creation with its device-generated stable ID', async () => {
+    restaurantOrderService.createReservation.mockResolvedValueOnce({
+      id: '0123456789abcdef01234567',
+      status: 'reserved',
+    });
+
+    await expect(_private.executeRestaurantCommand(request, {
+      operationId: 'offline-reservation-0001',
+      payload: {
+        command: 'CREATE_RESERVATION',
+        data: {
+          tableId: 'table-1',
+          guestName: 'Aline',
+          guestPhone: '+250700000000',
+          guestCount: 2,
+          startsAt: '2026-10-15T12:00:00.000Z',
+          endsAt: '2026-10-15T13:00:00.000Z',
+          offlineReservationId: '0123456789abcdef01234567',
+        },
+      },
+    })).resolves.toMatchObject({ id: '0123456789abcdef01234567' });
+
+    expect(restaurantOrderService.createReservation).toHaveBeenCalledWith(
+      'company-1',
+      expect.objectContaining({ offlineReservationId: '0123456789abcdef01234567' }),
+      expect.objectContaining({ userId: 'pos-cashier-2' }),
+    );
+  });
+
+  test('replays offline reservation cancellation by reservation ID', async () => {
+    restaurantOrderService.cancelReservation.mockResolvedValueOnce({
+      id: '0123456789abcdef01234567',
+      status: 'cancelled',
+    });
+
+    await expect(_private.executeRestaurantCommand(request, {
+      operationId: 'offline-reservation-cancel-0001',
+      payload: {
+        command: 'CANCEL_RESERVATION',
+        data: { reservationId: '0123456789abcdef01234567' },
+      },
+    })).resolves.toMatchObject({
+      id: '0123456789abcdef01234567',
+      status: 'cancelled',
+    });
+    expect(restaurantOrderService.cancelReservation).toHaveBeenCalledWith(
+      'company-1',
+      '0123456789abcdef01234567',
+      expect.objectContaining({ userId: 'pos-cashier-2' }),
+    );
+  });
+
+  test('does not allow bill issuance through the offline Restaurant dispatcher', async () => {
+    await expect(_private.executeRestaurantCommand(request, {
+      operationId: 'offline-bill-issue-0001',
+      payload: {
+        command: 'ISSUE_BILL',
+        data: { orderId: 'order-1' },
+      },
+    })).rejects.toMatchObject({ code: 'POS_RESTAURANT_OFFLINE_COMMAND_UNSUPPORTED' });
+    expect(restaurantBillService.issueBill).not.toHaveBeenCalled();
   });
 
   test('syncs a signed paid-in movement through the existing shift controller and reserves the current cap', async () => {

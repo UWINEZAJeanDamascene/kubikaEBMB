@@ -15,7 +15,7 @@ function buildStockBatchInclude(populate = []) {
   const inc = {};
   for (const p of populate) {
     const path = typeof p === 'object' ? p.path : p;
-    if (path === 'product') inc.product = { select: { id: true, name: true, sku: true, unit: true, trackingType: true } };
+    if (path === 'product') inc.product = { select: { id: true, name: true, sku: true, unit: true, trackingType: true, customFields: true } };
     if (path === 'warehouse') inc.warehouse = { select: { id: true, name: true, code: true } };
   }
   return Object.keys(inc).length ? inc : undefined;
@@ -33,11 +33,13 @@ const FIELD_MAP = {
   qtyOnHand: { target: 'qtyOnHand' },
   reservedQuantity: { target: 'reservedQuantity' },
   unitCost: { target: 'unitCost' },
+  pharmacyPriceCeiling: { target: 'pharmacyPriceCeiling' },
   expiryDate: { target: 'expiryDate' },
   manufactureDate: { target: 'manufactureDate' },
   lotNumber: { target: 'lotNumber' },
   recallStatus: { target: 'recallStatus' },
   isQuarantined: { target: 'isQuarantined' },
+  quarantineReason: { target: 'quarantineReason' },
   createdAt: { target: 'createdAt' },
   updatedAt: { target: 'updatedAt' },
 };

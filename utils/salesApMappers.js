@@ -138,6 +138,7 @@ function invoiceLineToApi(row) {
       lineSubtotal: qtyNum(row.lineSubtotal),
       lineTax: qtyNum(row.lineTax),
       lineTotal: qtyNum(row.lineTotal),
+      pharmacySalesUnitSnapshot: row.pharmacySalesUnitSnapshot ?? null,
       isServiceLine: row.isServiceLine === true,
       serviceChargeExempt: row.serviceChargeExempt === true,
       unitCost: moneyStr(row.unitCost),
@@ -319,6 +320,7 @@ async function invoiceTranslateCreate(data) {
       isServiceLine: line.isServiceLine === true,
       serviceChargeExempt: line.serviceChargeExempt === true,
       serialNumbers: Array.isArray(line.serialNumbers) ? line.serialNumbers : [],
+      pharmacySalesUnitSnapshot: line.pharmacySalesUnitSnapshot ?? null,
     };
   });
 

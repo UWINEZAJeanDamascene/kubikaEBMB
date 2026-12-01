@@ -181,6 +181,9 @@ function jsonValue(value, fallback) {
 }
 
 function buildCheckoutLines(order) {
+  if (order.items.some((item) => item.actionApproval?.status === 'pending')) {
+    throw fail('RESTAURANT_ITEM_ACTION_APPROVAL_PENDING', 'Resolve every pending void or comp request before issuing the bill.', 409);
+  }
   const sentItems = order.items.filter((item) => item.status === 'sent');
   if (!sentItems.length) throw fail('RESTAURANT_ORDER_EMPTY', 'Add and send at least one item before issuing the bill.', 409);
   return sentItems.map((item) => {
@@ -199,28 +202,46 @@ function buildCheckoutLines(order) {
     const promotionDiscount = promotion
       ? Math.max(0, basePrice - Number(promotion.unitPrice || basePrice))
       : 0;
-    const discountPct = unitPrice > 0
-      ? Number((promotionDiscount / unitPrice * 100).toFixed(8))
-      : 0;
+    const discountPct = item.comped
+      ? 100
+      : (unitPrice > 0
+        ? Number((promotionDiscount / unitPrice * 100).toFixed(8))
+        : 0);
     if (!Number.isFinite(unitPrice) || unitPrice < 0 || !Number.isFinite(taxRate) || taxRate < 0 || taxRate > 100) {
       throw fail('RESTAURANT_BILL_LINE_INVALID', `The saved price or tax for ${item.name} is invalid.`, 409);
     }
     const modifierText = modifiers.length
       ? `Modifiers: ${modifiers.map((modifier) => modifier.name).join(', ')}`
       : '';
+    const comboText = Array.isArray(item.comboComponents) && item.comboComponents.length
+      ? `Includes: ${item.comboComponents.map((component) => component.name).join(', ')}`
+      : '';
     const noteText = item.note ? `Note: ${item.note}` : '';
-    const description = [item.name, modifierText, noteText].filter(Boolean).join(' · ');
+    const compText = item.comped ? `Comp: ${String(item.compReason || 'Manager-approved comp')}` : '';
+    const description = [item.name, comboText, modifierText, noteText, compText].filter(Boolean).join(' · ');
     return {
       itemId: String(item.id),
+      seatNumber: item.seatNumber == null ? null : Number(item.seatNumber),
       productId: String(item.productId),
       name: String(item.name),
       sku: String(item.sku || ''),
       quantity: Number(item.quantity),
       unitPrice,
       discountPct,
+      comped: item.comped === true,
+      compReason: item.comped ? String(item.compReason || '') : null,
+      compedById: item.comped ? item.compedById || null : null,
+      compApprovedById: item.comped ? item.compApprovedById || null : null,
+      menuCategoryId: item.menuCategoryId || null,
+      menuCategoryName: item.menuCategoryName || null,
       promotionSnapshot: promotion,
       taxCode: String(item.taxCode || (taxRate > 0 ? 'B' : 'A')),
       taxRate,
+      taxRateId: item.taxRateId || null,
+      taxSource: item.taxSource || 'product',
+      taxOverrideStatus: item.taxOverrideStatus || 'none',
+      priceSource: item.priceSource || 'product',
+      classification: item.classification || null,
       serviceChargeExempt: item.serviceChargeExempt === true,
       stockMode: item.stockMode || 'none',
       barStockProductId: item.barStockProductId || null,
@@ -782,11 +803,18 @@ async function moveItemsBetweenChecks(companyIdValue, orderIdValue, req) {
         unitPrice: line.unitPrice,
         taxCode: line.taxCode,
         taxRate: line.taxRate,
+        taxRateId: line.taxRateId,
+        taxSource: line.taxSource,
+        taxOverrideStatus: line.taxOverrideStatus,
+        priceSource: line.priceSource,
+        classification: line.classification,
         serviceChargeExempt: line.serviceChargeExempt === true,
         stockMode: line.stockMode,
         barStockProductId: line.barStockProductId,
         promotionSnapshot: line.promotionSnapshot,
         discountPct: line.discountPct,
+        comped: line.comped,
+        compReason: line.compReason,
         description: line.description,
       })),
     };
@@ -892,6 +920,10 @@ async function issueBill(companyIdValue, orderIdValue, req) {
     throw fail('POS_PAYMENT_FLOW_DISABLED', 'Enable Payments V2 for this register before issuing Restaurant bills.', 409);
   }
   const billingSettings = await billingSettingsService.getSettings(companyId);
+  billingSettingsService.assertFiscalTreatmentApproved({
+    tipsEnabled: false,
+    serviceChargeMode: billingSettings.serviceChargeMode,
+  }, billingSettings.fiscalGateOpen);
   const serviceChargeOverride = assertServiceChargeOverride(req, billingSettings, actor);
   let serviceChargeSettings = null;
   let serviceChargeTaxClass = null;
@@ -926,8 +958,8 @@ async function issueBill(companyIdValue, orderIdValue, req) {
   }
 
   const splitType = String(req.body?.splitType || 'single').toLowerCase();
-  if (!['single', 'item', 'equal', 'amount'].includes(splitType)) {
-    throw fail('RESTAURANT_BILL_SPLIT_INVALID', 'Choose single, item, equal, or custom amount splitting.', 400);
+  if (!['single', 'item', 'equal', 'amount', 'seat'].includes(splitType)) {
+    throw fail('RESTAURANT_BILL_SPLIT_INVALID', 'Choose single, item, seat, equal, or custom amount splitting.', 400);
   }
   const requestedGuestCount = Number(req.body?.guestCount);
   if (splitType === 'equal' && (!Number.isInteger(requestedGuestCount)
@@ -954,11 +986,26 @@ async function issueBill(companyIdValue, orderIdValue, req) {
     orderId,
     actor,
     `restaurant-bill-issued-${orderId}`,
+    { splitBySeat: splitType === 'seat', maxSeatCount: MAX_GUESTS },
   );
   const checkoutLines = buildCheckoutLines(order);
-  let guestCount = Number(req.body?.guestCount);
+  let guestCount = splitType === 'seat' ? Number(order.guestCount) : Number(req.body?.guestCount);
   let checkPlans;
-  if (splitType === 'item') {
+  if (splitType === 'seat') {
+    const linesBySeat = new Map();
+    for (const line of checkoutLines) {
+      const current = linesBySeat.get(line.seatNumber) || [];
+      current.push(line);
+      linesBySeat.set(line.seatNumber, current);
+    }
+    checkPlans = [...linesBySeat.entries()]
+      .sort(([left], [right]) => left - right)
+      .map(([seatNumber, lines]) => ({
+        checkNumber: seatNumber,
+        guestNumber: seatNumber,
+        lines,
+      }));
+  } else if (splitType === 'item') {
     if (!Number.isInteger(guestCount)) {
       guestCount = Math.max(0, ...(Array.isArray(req.body?.checks)
         ? req.body.checks.map((check) => Number(check?.guestNumber) || 0)
@@ -975,7 +1022,7 @@ async function issueBill(companyIdValue, orderIdValue, req) {
 
   const createdChecks = [];
   for (const plan of checkPlans) {
-    const planKey = splitType === 'item' ? `_${plan.guestNumber}` : '';
+    const planKey = splitType === 'item' || splitType === 'seat' ? `_${plan.guestNumber}` : '';
     const restaurantCheckout = {
       version: 1,
       orderId,
@@ -989,6 +1036,11 @@ async function issueBill(companyIdValue, orderIdValue, req) {
         unitPrice: line.unitPrice,
         taxCode: line.taxCode,
         taxRate: line.taxRate,
+        taxRateId: line.taxRateId,
+        taxSource: line.taxSource,
+        taxOverrideStatus: line.taxOverrideStatus,
+        priceSource: line.priceSource,
+        classification: line.classification,
         serviceChargeExempt: line.serviceChargeExempt === true,
         promotionSnapshot: line.promotionSnapshot,
         discountPct: line.discountPct,
@@ -1276,6 +1328,13 @@ async function settleBill(companyIdValue, billIdValue, req) {
   if (!bill) throw fail('RESTAURANT_BILL_NOT_FOUND', 'This Restaurant bill is not available in this company.', 404);
   if (bill.status !== 'pending_payment') {
     throw fail('RESTAURANT_BILL_NOT_PAYABLE', 'This check is not ready to accept payment. Refresh and ask a manager if it remains blocked.', 409);
+  }
+  if (Number(bill.serviceChargeAmount || 0) > 0 || Number(bill.serviceChargeTaxAmount || 0) > 0) {
+    const fiscalGateOpen = await billingSettingsService.isFiscalGateOpen(companyId);
+    billingSettingsService.assertFiscalTreatmentApproved(
+      { tipsEnabled: false, serviceChargeMode: 'income' },
+      fiscalGateOpen,
+    );
   }
 
   const [invoice, availability] = await Promise.all([

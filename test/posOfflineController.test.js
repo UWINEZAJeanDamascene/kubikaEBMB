@@ -235,6 +235,54 @@ describe('POS offline controller', () => {
     );
   });
 
+  test('includes configured Pharmacy units and prices in the signed offline snapshot only for Pharmacy tills', async () => {
+    SystemSettingsService.get.mockResolvedValue({
+      pos_offline_enabled: true,
+      pos_offline_max_hours: 12,
+      pos_offline_queue_limit: 100000,
+      allow_negative_stock: false,
+    });
+    findClaimedRegister.mockResolvedValue({ id: IDS.register, code: IDS.registerCode, systemTillType: 'pharmacy' });
+    Warehouse.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue({ _id: IDS.warehouse }) });
+    TillSession.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue({ _id: IDS.till }) });
+    Product.find.mockReturnValue(query([{
+      _id: IDS.product,
+      name: 'Paracetamol',
+      sellingPrice: 1000,
+      unit: 'tablet',
+      taxRate: 0,
+      isStockable: true,
+      trackingType: 'none',
+      averageCost: 400,
+      customFields: { pharmacy: {
+        salesUnits: [{ code: 'box', label: 'Box of 10', baseQuantity: 10, priceRwf: 9000 }],
+        salesUnitTiers: [
+          { salesUnitCode: 'box', minQuantity: 5, priceRwf: 8500 },
+          { salesUnitCode: 'box', minQuantity: 2, priceRwf: 8000, customerGroupTag: 'clinic' },
+        ],
+        customerGroupPrices: [{ salesUnitCode: 'box', customerGroupTag: 'clinic', priceRwf: 7000 }],
+      } },
+    }]));
+    StockLevel.find.mockReturnValue(query([]));
+    StockSerialNumber.find.mockReturnValue(query([]));
+    const database = dbClient();
+    database.$queryRawUnsafe.mockImplementation(async (sql) => (
+      String(sql).includes('FROM warehouses w') ? [] : []
+    ));
+
+    const res = response();
+    await issueSnapshot(snapshotRequest(), res, (error) => { throw error; });
+
+    const snapshotInsert = database.$executeRawUnsafe.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO pos_offline_snapshots'));
+    const snapshotData = JSON.parse(snapshotInsert[8]);
+    expect(snapshotData.products[IDS.product].pharmacySellingUnits).toEqual([
+      { code: 'base', label: 'tablet', baseQuantity: 1, priceRwf: 1000, priceTiers: [] },
+      { code: 'box', label: 'Box of 10', baseQuantity: 10, priceRwf: 9000, priceTiers: [{ minQuantity: 5, priceRwf: 8500 }] },
+    ]);
+    expect(snapshotData.products[IDS.product].pharmacySellingUnits[1]).not.toHaveProperty('customerGroupPrices');
+    expect(res.body.data.pharmacySellingUnitsByProduct[IDS.product]).toEqual(snapshotData.products[IDS.product].pharmacySellingUnits);
+  });
+
   test('reads snapshot products, stock, and serials in HTTP-safe batches', async () => {
     SystemSettingsService.get.mockResolvedValue({
       pos_offline_enabled: true,

@@ -11,6 +11,7 @@ const StockLevel = require('../models/StockLevel');
 const InventoryBatch = require('../models/InventoryBatch');
 const StockBatch = require('../models/StockBatch');
 const StockSerialNumber = require('../models/StockSerialNumber');
+const { isExpiredOn, isValidExpiryDate } = require('./pharmacyBatchSafetyService');
 const { createLayer } = require('./inventoryService');
 const JournalService = require('./journalService');
 const FiscalService = require('./fiscalService');
@@ -121,8 +122,17 @@ async function createOpeningStock({
     if (!product) throw badRequest('Product not found', 404);
     if (!warehouse) throw badRequest('Warehouse not found', 404);
 
-    const trackingType = String(product.trackingType || 'none').toLowerCase();
+    const trackingType = product.trackingType === 'serial' || product.trackSerialNumbers
+      ? 'serial'
+      : product.trackingType === 'batch' || product.trackBatch ? 'batch' : 'none';
+    const isPharmacyMedicine = Boolean(product.customFields?.pharmacy);
     const normalizedSerials = (serialNumbers || []).map((serial) => String(serial).trim().toUpperCase()).filter(Boolean);
+    if (isPharmacyMedicine) {
+      if (trackingType !== 'batch') throw badRequest('Pharmacy medicines must use batch tracking before opening stock can be recorded.', 409, 'PHARMACY_BATCH_TRACKING_REQUIRED');
+      if (!batchNumber) throw badRequest('Batch number is required for Pharmacy opening stock.');
+      if (!isValidExpiryDate(expiryDate)) throw badRequest('A valid expiry date is required for Pharmacy opening stock.', 422, 'PHARMACY_BATCH_EXPIRY_REQUIRED');
+      if (isExpiredOn(expiryDate)) throw badRequest('Expired Pharmacy stock cannot be added to saleable opening stock.', 422, 'PHARMACY_BATCH_ALREADY_EXPIRED');
+    }
     if (requireTrackingIdentifiers && trackingType === 'batch' && !batchNumber) throw badRequest('Batch number is required for batch-tracked opening stock.');
     if (requireTrackingIdentifiers && trackingType === 'serial' && normalizedSerials.length !== qty) throw badRequest(`Exactly ${qty} serial numbers are required for this product.`);
     if (trackingType === 'serial' && normalizedSerials.length && normalizedSerials.length !== qty) throw badRequest(`Exactly ${qty} serial numbers are required for this product.`);
@@ -317,7 +327,9 @@ async function ensureImportedTrackingRecords({
     const product = await Product.findOne({ _id: productId, company: companyId });
     const warehouse = await Warehouse.findOne({ _id: warehouseId, company: companyId });
     if (!product || !warehouse) throw badRequest('Product or warehouse not found while attaching imported tracking identifiers.', 404);
-    const trackingType = String(product.trackingType || 'none').toLowerCase();
+    const trackingType = product.trackingType === 'serial' || product.trackSerialNumbers
+      ? 'serial'
+      : product.trackingType === 'batch' || product.trackBatch ? 'batch' : 'none';
     const qty = toNumber(quantity);
     let trackedBatch = null;
 

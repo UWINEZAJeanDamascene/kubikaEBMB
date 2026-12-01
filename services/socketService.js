@@ -156,9 +156,9 @@ const init = (server, options = {}) => {
 
       socket.on('restaurant:display:join', async (payload, acknowledge) => {
         const station = String(payload?.station || '').trim().toLowerCase();
-        if (!['kitchen', 'bar'].includes(station)) {
+        if (!['kitchen', 'bar', 'grill'].includes(station)) {
           if (typeof acknowledge === 'function') {
-            acknowledge({ success: false, message: 'Choose Kitchen or Bar.' });
+            acknowledge({ success: false, message: 'Choose Kitchen, Bar, or Grill.' });
           }
           return;
         }
@@ -225,7 +225,7 @@ const emitToCompany = (companyId, event, payload) => {
 };
 
 const emitToRestaurantStation = (companyId, station, event, payload) => {
-  if (!io || !companyId || !['kitchen', 'bar'].includes(String(station))) return;
+  if (!io || !companyId || !['kitchen', 'bar', 'grill'].includes(String(station))) return;
   try {
     io.to(`restaurant_display_${restaurantDisplayKey(companyId, station)}`).emit(event, payload);
   } catch (err) {
@@ -243,7 +243,7 @@ const emitToRestaurantPos = (companyId, event, payload) => {
 };
 
 const hasRestaurantDisplay = (companyId, station) => {
-  if (!companyId || !['kitchen', 'bar'].includes(String(station))) return false;
+  if (!companyId || !['kitchen', 'bar', 'grill'].includes(String(station))) return false;
   return Boolean(restaurantDisplays.get(restaurantDisplayKey(companyId, station))?.size);
 };
 

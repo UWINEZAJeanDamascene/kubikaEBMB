@@ -2,6 +2,7 @@
 
 const { dbClient } = require('../lib/prisma');
 const { generateObjectId } = require('../utils/objectId');
+const { runInTransaction } = require('../services/transactionService');
 
 const companyIdFor = (req) => String(req.user?.company?._id || req.user?.companyId || '');
 const validId = (value) => /^[0-9a-f]{24}$/i.test(String(value || ''));
@@ -175,8 +176,7 @@ exports.replacePrices = async (req, res, next) => {
     if (!validId(priceListId) || !items) {
       return res.status(400).json({ success: false, code: 'PRICE_LIST_PRICES_INVALID', message: 'Prices must contain unique valid product IDs and non-negative amounts with at most four decimal places.' });
     }
-    const database = dbClient();
-    await database.$transaction(async (tx) => {
+    await runInTransaction(async (tx) => {
       const lists = await tx.$queryRawUnsafe(
         'SELECT id FROM price_lists WHERE id = $1 AND company_id = $2 AND is_active = TRUE FOR UPDATE',
         priceListId, companyId,

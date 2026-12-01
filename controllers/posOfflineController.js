@@ -17,6 +17,7 @@ const { issueCapability } = require('../services/posOfflineCapabilityService');
 const moduleEntitlementService = require('../services/moduleEntitlementService');
 const { getWarehousePriceListPrices, effectivePrice } = require('../services/priceListService');
 const { getWarehouseTransferVisibility } = require('../services/posTransferVisibilityService');
+const { getEffectiveBranchProfile } = require('../services/pharmacyBranchProfileService');
 const { nextReferenceNo } = require('../utils/referenceNumbers');
 const { generateObjectId } = require('../utils/objectId');
 const {
@@ -26,6 +27,8 @@ const {
 } = require('../services/posOfflineActionCapsService');
 const { resolveOfflinePolicy } = require('../services/posOfflinePolicyService');
 const { allocateOfflineReceiptBlock, RECEIPT_BLOCK_SIZE } = require('../services/posOfflineReceiptNumberService');
+const { isExpiredOn, isValidExpiryDate } = require('../services/pharmacyBatchSafetyService');
+const { buildPharmacyOfflineSellingUnits } = require('../utils/pharmacySellingUnitPricing');
 
 const id = () => randomBytes(12).toString('hex');
 const SNAPSHOT_READ_BATCH_SIZE = 500;
@@ -96,6 +99,14 @@ exports.issueSnapshot = async (req, res, next) => {
     if (!claimedRegister) {
       return res.status(403).json({ success: false, code: 'POS_REGISTER_CLAIM_REQUIRED', message: 'This device is not assigned to the requested POS register.' });
     }
+    const isPharmacyRegister = String(claimedRegister.systemTillType || '').toLowerCase() === 'pharmacy';
+    const pharmacyBranchId = isPharmacyRegister ? String(claimedRegister.branchId || '') : '';
+    if (pharmacyBranchId && String(warehouseId) !== pharmacyBranchId) {
+      return res.status(403).json({ success: false, code: 'PHARMACY_BRANCH_WAREHOUSE_MISMATCH', message: 'This Pharmacy register can only create offline snapshots for its assigned branch.' });
+    }
+    const pharmacyBranchProfile = pharmacyBranchId
+      ? await getEffectiveBranchProfile(dbClient(), companyId, pharmacyBranchId)
+      : null;
     const offlinePolicy = resolveOfflinePolicy(settings.pos_offline_policy || settings.posOfflinePolicy, {
       settings: {
         posOfflineEnabled: settings.pos_offline_enabled,
@@ -130,7 +141,7 @@ exports.issueSnapshot = async (req, res, next) => {
       { company: companyId, isActive: true },
       {
         maxRows: MAX_SNAPSHOT_PRODUCTS,
-        select: '_id name sku sellingPrice unit taxRate taxCode isStockable trackingType trackSerialNumbers trackBatch averageCost',
+        select: '_id name sku sellingPrice unit taxRate taxCode isStockable trackingType trackSerialNumbers trackBatch averageCost customFields',
       },
     );
     if (products.length > MAX_SNAPSHOT_PRODUCTS) {
@@ -140,6 +151,9 @@ exports.issueSnapshot = async (req, res, next) => {
     const batchProductIds = products
       .filter((product) => product.trackingType === 'batch' || product.trackBatch)
       .map((product) => String(product._id));
+    const pharmacyProductIds = new Set(products
+      .filter((product) => Boolean(product.customFields?.pharmacy))
+      .map((product) => String(product._id)));
     const [stockRows, serialRows, promotionRows, priceListPricing, transferVisibility] = await Promise.all([
       readSnapshotRowsInBatches(StockLevel, {
         company_id: companyId,
@@ -155,7 +169,7 @@ exports.issueSnapshot = async (req, res, next) => {
         'SELECT id, name, code, discount_type AS "discountType", value, starts_at AS "startsAt", ends_at AS "endsAt" FROM pos_promotions WHERE company_id = $1 AND is_active = TRUE AND starts_at <= CURRENT_TIMESTAMP AND ends_at > CURRENT_TIMESTAMP',
         companyId,
       ),
-      getWarehousePriceListPrices(companyId, warehouseId, productIds),
+      getWarehousePriceListPrices(companyId, warehouseId, productIds, new Date(), pharmacyBranchProfile?.priceListId || null, Boolean(pharmacyBranchProfile?.priceListId)),
       getWarehouseTransferVisibility(companyId, warehouseId, productIds),
     ]);
     const batchRows = [];
@@ -207,8 +221,11 @@ exports.issueSnapshot = async (req, res, next) => {
     const snapshotIssuedAt = Date.now();
     for (const batch of batchRows) {
       const availableQuantity = Math.max(0, number(batch.qtyOnHand) - number(batch.reservedQuantity));
-      const expiryDate = batch.expiryDate ? new Date(batch.expiryDate) : null;
-      if (availableQuantity <= 0 || (expiryDate && expiryDate.getTime() < snapshotIssuedAt)) continue;
+      const expiryDate = isValidExpiryDate(batch.expiryDate) ? new Date(batch.expiryDate) : null;
+      const pharmacyBatch = pharmacyProductIds.has(String(batch.productId));
+      if (availableQuantity <= 0) continue;
+      if (pharmacyBatch && (!expiryDate || isExpiredOn(expiryDate, snapshotIssuedAt))) continue;
+      if (!pharmacyBatch && expiryDate && expiryDate.getTime() < snapshotIssuedAt) continue;
       const key = String(batch.productId);
       const values = batchesByProduct.get(key) || [];
       values.push({
@@ -230,9 +247,11 @@ exports.issueSnapshot = async (req, res, next) => {
       ));
       for (const batch of batches) delete batch.createdAt;
     }
+    const pharmacyTill = String(claimedRegister.systemTillType || '').trim().toLowerCase() === 'pharmacy';
     const productSnapshots = Object.fromEntries(products.map((product) => {
       const productId = String(product._id);
       const stock = stockByProduct.get(productId);
+      const signedPrice = effectivePrice(productId, number(product.sellingPrice), priceListPricing.priceByProduct);
       const trackingType = product.trackingType === 'serial' || product.trackSerialNumbers
         ? 'serial'
         : product.trackingType === 'batch' || product.trackBatch
@@ -243,11 +262,15 @@ exports.issueSnapshot = async (req, res, next) => {
         sku: product.sku || '',
         unit: product.unit || 'pcs',
         standardPrice: number(product.sellingPrice),
-        price: effectivePrice(productId, number(product.sellingPrice), priceListPricing.priceByProduct),
+        price: signedPrice,
         taxRate: resolveSnapshotTaxRate(product),
         taxCode: product.taxCode || (resolveSnapshotTaxRate(product) > 0 ? 'B' : 'A'),
         isStockable: product.isStockable !== false,
         trackingType,
+        pharmacyMedicine: Boolean(product.customFields?.pharmacy),
+        ...(pharmacyTill && product.customFields?.pharmacy
+          ? { pharmacySellingUnits: buildPharmacyOfflineSellingUnits(product, signedPrice) }
+          : {}),
         averageCost: number(product.averageCost),
         availableStock: Math.max(0, number(stock?.qty_on_hand) - number(stock?.qty_reserved)),
         batches: batchesByProduct.get(productId) || [],
@@ -368,6 +391,11 @@ exports.issueSnapshot = async (req, res, next) => {
         paymentFlow,
         receiptNumbers,
         productCount: products.length,
+        ...(pharmacyTill ? {
+          pharmacySellingUnitsByProduct: Object.fromEntries(Object.entries(productSnapshots)
+            .filter(([, snapshot]) => Array.isArray(snapshot.pharmacySellingUnits))
+            .map(([productId, snapshot]) => [productId, snapshot.pharmacySellingUnits])),
+        } : {}),
         serialNumbersByProduct: Object.fromEntries([...serialsByProduct.entries()]),
         batchesByProduct: publicBatchesByProduct,
         transfersByProduct: transferVisibility,

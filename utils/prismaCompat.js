@@ -451,6 +451,11 @@ function translateSort(sort, fieldMap = {}) {
   return Object.entries(sort).map(([field, dir]) => {
     const mapped = mapField(field);
     if (!mapped) return null;
+    if (dir && typeof dir === 'object' && ['asc', 'desc'].includes(dir.sort)) {
+      const order = { sort: dir.sort };
+      if (dir.nulls === 'first' || dir.nulls === 'last') order.nulls = dir.nulls;
+      return { [mapped]: order };
+    }
     return { [mapped]: dir === -1 || dir === 'desc' ? 'desc' : 'asc' };
   }).filter(Boolean);
 }
@@ -669,19 +674,20 @@ function addLegacyDocMethods(doc) {
 }
 function wrapMutableDoc(apiDoc, config) {
   if (!apiDoc || !config.mutable || apiDoc.__mutable) return apiDoc;
+  const lineField = config.lineField || 'lines';
   const doc = { ...apiDoc, __mutable: true };
 
   // Controllers replace `doc.lines` wholesale before saving. Remember the array
   // we loaded so save() can tell a line edit from an untouched header update and
   // only rewrite child rows when they actually changed.
   Object.defineProperty(doc, '__loadedLines', {
-    value: doc.lines,
+    value: doc[lineField],
     writable: true,
     enumerable: false,
     configurable: true,
   });
   Object.defineProperty(doc, '__loadedLinesSnapshot', {
-    value: snapshotLines(doc.lines),
+    value: snapshotLines(doc[lineField]),
     writable: true,
     enumerable: false,
     configurable: true,
@@ -707,11 +713,11 @@ function wrapMutableDoc(apiDoc, config) {
   doc.toJSON = () => doc.toObject();
 
   // Mongoose subdocument Array#id(id) compatibility for embedded lines.
-  if (Array.isArray(doc.lines) && typeof doc.lines.id !== 'function') {
-    Object.defineProperty(doc.lines, 'id', {
+  if (Array.isArray(doc[lineField]) && typeof doc[lineField].id !== 'function') {
+    Object.defineProperty(doc[lineField], 'id', {
       value(id) {
         const sid = String(id);
-        return doc.lines.find((l) => String(l._id) === sid || String(l.id) === sid || String(l.lineId) === sid) || null;
+        return doc[lineField].find((l) => String(l._id) === sid || String(l.id) === sid || String(l.lineId) === sid) || null;
       },
       enumerable: false,
       configurable: true,
@@ -753,8 +759,8 @@ function wrapMutableDoc(apiDoc, config) {
       Object.entries(stableMethods).filter(([, method]) => typeof method === 'function'),
     ));
     doc.__mutable = true;
-    doc.__loadedLines = doc.lines;
-    doc.__loadedLinesSnapshot = snapshotLines(doc.lines);
+    doc.__loadedLines = doc[lineField];
+    doc.__loadedLinesSnapshot = snapshotLines(doc[lineField]);
     doc.__loadedStatus = doc.status;
     if (typeof config.afterSave === 'function') {
       await config.afterSave(doc, { prevStatus });
@@ -782,7 +788,8 @@ function snapshotLines(lines) {
  * are untouched, so ordinary header saves leave the child rows alone.
  */
 async function rewrittenLines(doc, config) {
-  if (!Array.isArray(doc.lines)) return null;
+  const lineField = config.lineField || 'lines';
+  if (!Array.isArray(doc[lineField])) return null;
   const delegate = config.delegate();
   const relations = MODEL_RELATION_TARGETS.get(delegate && delegate.name);
   if (!relations || !relations.has('lines') || !config.translateCreate) return null;
@@ -795,13 +802,13 @@ async function rewrittenLines(doc, config) {
   if (Array.isArray(doc.__loadedLinesSnapshot)) {
     const previous = await config.translateCreate({
       ...doc.toObject(),
-      lines: doc.__loadedLinesSnapshot,
+      [lineField]: doc.__loadedLinesSnapshot,
     });
     const previousLines = previous && previous.lines && Array.isArray(previous.lines.create)
       ? previous.lines.create
       : [];
     if (isDeepStrictEqual(create, previousLines)) return null;
-  } else if (doc.lines === doc.__loadedLines) {
+  } else if (doc[lineField] === doc.__loadedLines) {
     return null;
   }
 

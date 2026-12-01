@@ -118,6 +118,42 @@ describe('POS hardware settings', () => {
     }));
   });
 
+  test('accepts a Grill station printer and rejects a printer from another station', async () => {
+    const companyId = 'a'.repeat(24);
+    const registerId = 'b'.repeat(24);
+    const printerId = 'c'.repeat(24);
+    mockPrisma.posRegister.findFirst.mockResolvedValue({ id: registerId, systemTillType: 'restaurant' });
+    mockPrisma.systemSettings.findUnique.mockResolvedValue(null);
+    mockPrisma.systemSettings.upsert.mockImplementation(async ({ create }) => ({
+      posDrawerSettings: create.posDrawerSettings,
+      posHardwareSettings: create.posHardwareSettings,
+    }));
+    mockPrisma.posPrintPrinter.findMany.mockResolvedValue([{ id: printerId, role: 'grill' }]);
+    const req = {
+      user: { company: { _id: companyId }, id: 'd'.repeat(24) },
+      body: { scope: 'register', registerId, printerRoles: { grill: printerId } },
+    };
+    const res = response();
+
+    await controller.saveHardwareSettings(req, res, jest.fn());
+
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+    expect(mockPrisma.systemSettings.upsert).toHaveBeenCalled();
+
+    jest.clearAllMocks();
+    mockPrisma.posRegister.findFirst.mockResolvedValue({ id: registerId, systemTillType: 'restaurant' });
+    mockPrisma.posPrintPrinter.findMany.mockResolvedValue([{ id: printerId, role: 'kitchen' }]);
+    const mismatchResponse = response();
+
+    await controller.saveHardwareSettings(req, mismatchResponse, jest.fn());
+
+    expect(mismatchResponse.status).toHaveBeenCalledWith(400);
+    expect(mismatchResponse.json).toHaveBeenCalledWith(expect.objectContaining({
+      code: 'PRINT_PRINTER_STATION_ROLE_MISMATCH',
+    }));
+    expect(mockPrisma.systemSettings.upsert).not.toHaveBeenCalled();
+  });
+
   test('saves a validated per-register print path and fallback policy', async () => {
     const companyId = 'a'.repeat(24);
     const registerId = 'b'.repeat(24);

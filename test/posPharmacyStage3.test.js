@@ -3,6 +3,7 @@
 const {
   batchStatus,
   allocateFefo,
+  matchesFefoAllocation,
   reconcileBatchQuantity,
 } = require('../services/pharmacyBatchSafetyService');
 
@@ -24,6 +25,35 @@ describe('Pharmacy Stage 3 batch and FEFO safety', () => {
       { batchId: 'early', batchNo: 'EARLY', quantity: 3 },
       { batchId: 'late', batchNo: 'LATE', quantity: 3 },
     ]);
+  });
+
+  test('treats missing-expiry Pharmacy batches as unsaleable and rejects a later-batch override', () => {
+    const at = new Date('2026-11-23T10:00:00Z');
+    const batches = [
+      { id: 'early', batchNo: 'EARLY', qtyOnHand: 3, expiryDate: '2026-12-15' },
+      { id: 'late', batchNo: 'LATE', qtyOnHand: 5, expiryDate: '2027-01-01' },
+      { id: 'unknown', batchNo: 'UNKNOWN', qtyOnHand: 50, expiryDate: null },
+    ];
+
+    expect(batchStatus(batches[2], at)).toBe('expiry_unknown');
+    expect(allocateFefo(batches, 4, at)).toEqual([
+      { batchId: 'early', batchNo: 'EARLY', quantity: 3 },
+      { batchId: 'late', batchNo: 'LATE', quantity: 1 },
+    ]);
+    expect(matchesFefoAllocation(batches, [{ batchId: 'late', quantity: 4 }], 4, at)).toBe(false);
+    expect(matchesFefoAllocation(batches, [{ batchId: 'other', quantity: 4 }], 4, at)).toBe(false);
+    expect(matchesFefoAllocation(batches, [
+      { batchId: 'early', quantity: 3 },
+      { batchId: 'late', quantity: 1 },
+    ], 4, at)).toBe(true);
+  });
+
+  test('treats date-only expiry as valid through that date and rejects impossible dates', () => {
+    const expiryDate = '2026-11-30';
+    const at = new Date('2026-11-30T21:00:00Z');
+    expect(batchStatus({ expiryDate }, at)).toBe('saleable');
+    expect(batchStatus({ expiryDate: '2026-02-30' }, new Date('2026-02-01T00:00:00Z'))).toBe('expiry_unknown');
+    expect(batchStatus({ expiryDate }, new Date('2026-12-01T00:00:00Z'))).toBe('expired');
   });
 
   test('returns exact available and reserved reconciliation', () => {

@@ -1,6 +1,10 @@
 jest.mock('../models/StockBatch', () => ({ find: jest.fn(), findOne: jest.fn() }));
 jest.mock('../models/InventoryBatch', () => ({ find: jest.fn() }));
 jest.mock('../models/StockSerialNumber', () => ({ find: jest.fn() }));
+const mockBatchUpdate = jest.fn();
+jest.mock('../lib/prisma', () => ({
+  dbClient: () => ({ $queryRawUnsafe: mockBatchUpdate }),
+}));
 
 const StockBatch = require('../models/StockBatch');
 const InventoryBatch = require('../models/InventoryBatch');
@@ -28,12 +32,15 @@ function query(rows) {
 }
 
 describe('shared POS tracked-stock service', () => {
-  beforeEach(() => jest.clearAllMocks());
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockBatchUpdate.mockResolvedValue([{ id: 'a'.repeat(24) }]);
+  });
 
   test('consumes eligible batches in FEFO order and mirrors quantity to legacy batch records', async () => {
     const session = { id: 'transaction-session' };
-    const first = { batchNo: 'EARLY', qtyOnHand: 3, unitCost: 10, expiryDate: new Date('2030-01-01'), save: jest.fn() };
-    const second = { batchNo: 'LATE', qtyOnHand: 5, unitCost: 20, expiryDate: new Date('2031-01-01'), save: jest.fn() };
+    const first = { _id: '1'.repeat(24), batchNo: 'EARLY', qtyOnHand: 3, unitCost: 10, expiryDate: new Date('2030-01-01'), save: jest.fn() };
+    const second = { _id: '2'.repeat(24), batchNo: 'LATE', qtyOnHand: 5, unitCost: 20, expiryDate: new Date('2031-01-01'), save: jest.fn() };
     const legacy = { availableQuantity: 4, quantity: 4, unitCost: 10, save: jest.fn(), updateStatus: jest.fn() };
     StockBatch.find.mockReturnValue(query([first, second]));
     InventoryBatch.find.mockImplementation((filter) => query(filter.batchNumber === 'EARLY' ? [legacy] : []));
@@ -42,15 +49,15 @@ describe('shared POS tracked-stock service', () => {
 
     expect(result).toEqual({
       allocations: [
-        { batchNo: 'EARLY', quantity: 3, unitCost: 10 },
-        { batchNo: 'LATE', quantity: 1, unitCost: 20 },
+        { batchId: '1'.repeat(24), batchNo: 'EARLY', expiryDate: new Date('2030-01-01'), quantity: 3, unitCost: 10 },
+        { batchId: '2'.repeat(24), batchNo: 'LATE', expiryDate: new Date('2031-01-01'), quantity: 1, unitCost: 20 },
       ],
       totalCost: 50,
       quantity: 4,
     });
-    expect(first.qtyOnHand).toBe(0);
-    expect(second.qtyOnHand).toBe(4);
-    expect(first.save).toHaveBeenCalledWith({ session });
+    expect(mockBatchUpdate).toHaveBeenCalledTimes(2);
+    expect(mockBatchUpdate.mock.calls[0][0]).toContain('is_quarantined = FALSE');
+    expect(first.save).not.toHaveBeenCalled();
     expect(legacy.availableQuantity).toBe(1);
     expect(legacy.save).toHaveBeenCalledWith({ session });
   });
@@ -64,17 +71,87 @@ describe('shared POS tracked-stock service', () => {
 
   test('does not consume quantity reserved by another pending sale', async () => {
     const held = { batchNo: 'HELD', qtyOnHand: 5, reservedQuantity: 5, unitCost: 2, save: jest.fn() };
-    const available = { batchNo: 'FREE', qtyOnHand: 3, reservedQuantity: 0, unitCost: 4, save: jest.fn() };
+    const available = { _id: '2'.repeat(24), batchNo: 'FREE', qtyOnHand: 3, reservedQuantity: 0, unitCost: 4, save: jest.fn() };
     const legacy = { availableQuantity: 3, quantity: 3, unitCost: 4, save: jest.fn() };
     StockBatch.find.mockReturnValue(query([held, available]));
     InventoryBatch.find.mockImplementation((filter) => query(filter.batchNumber === 'FREE' ? [legacy] : []));
 
     const result = await consumeTrackedBatches('co', 'product', 'warehouse', 2, {});
 
-    expect(result.allocations).toEqual([{ batchNo: 'FREE', quantity: 2, unitCost: 4 }]);
+    expect(result.allocations).toEqual([{ batchId: '2'.repeat(24), batchNo: 'FREE', expiryDate: null, quantity: 2, unitCost: 4 }]);
     expect(held.qtyOnHand).toBe(5);
     expect(held.save).not.toHaveBeenCalled();
-    expect(available.qtyOnHand).toBe(1);
+    expect(mockBatchUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  test('consumes an explicitly selected batch in the requested base-unit quantity', async () => {
+    const automatic = {
+      _id: 'aaaaaaaaaaaaaaaaaaaaaaaa',
+      batchNo: 'AUTO',
+      qtyOnHand: 10,
+      reservedQuantity: 0,
+      unitCost: 2,
+      expiryDate: new Date('2030-01-01'),
+      save: jest.fn(),
+    };
+    const selected = {
+      _id: 'bbbbbbbbbbbbbbbbbbbbbbbb',
+      batchNo: 'SELECTED',
+      qtyOnHand: 48,
+      reservedQuantity: 0,
+      unitCost: 4,
+      expiryDate: new Date('2031-01-01'),
+      save: jest.fn(),
+    };
+    StockBatch.find.mockReturnValue(query([automatic, selected]));
+    InventoryBatch.find.mockReturnValue(query([]));
+
+    const result = await consumeTrackedBatches('co', 'product', 'warehouse', 48, {}, [
+      { batchId: selected._id, quantity: 48 },
+    ]);
+
+    expect(result.allocations).toEqual([{ batchId: selected._id, batchNo: 'SELECTED', expiryDate: new Date('2031-01-01'), quantity: 48, unitCost: 4 }]);
+    expect(automatic.qtyOnHand).toBe(10);
+    expect(automatic.save).not.toHaveBeenCalled();
+    expect(selected.qtyOnHand).toBe(48);
+    expect(selected.save).not.toHaveBeenCalled();
+    expect(mockBatchUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  test('rejects a later-expiry Pharmacy batch override even when it has enough stock', async () => {
+    const earliest = {
+      _id: 'aaaaaaaaaaaaaaaaaaaaaaaa', batchNo: 'EARLY', qtyOnHand: 10,
+      reservedQuantity: 0, unitCost: 2, expiryDate: new Date('2030-01-01'), save: jest.fn(),
+    };
+    const later = {
+      _id: 'bbbbbbbbbbbbbbbbbbbbbbbb', batchNo: 'LATE', qtyOnHand: 10,
+      reservedQuantity: 0, unitCost: 4, expiryDate: new Date('2031-01-01'), save: jest.fn(),
+    };
+    StockBatch.find.mockReturnValue(query([earliest, later]));
+
+    await expect(consumeTrackedBatches('co', 'product', 'warehouse', 4, {}, [
+      { batchId: later._id, quantity: 4 },
+    ], { enforcePharmacyFefo: true })).rejects.toMatchObject({ code: 'POS_PHARMACY_FEFO_REQUIRED' });
+    expect(earliest.save).not.toHaveBeenCalled();
+    expect(later.save).not.toHaveBeenCalled();
+  });
+
+  test('rejects explicit batch allocations that do not total the converted base quantity', async () => {
+    const selected = {
+      _id: 'bbbbbbbbbbbbbbbbbbbbbbbb',
+      batchNo: 'SELECTED',
+      qtyOnHand: 48,
+      reservedQuantity: 0,
+      unitCost: 4,
+      expiryDate: new Date('2031-01-01'),
+      save: jest.fn(),
+    };
+    StockBatch.find.mockReturnValue(query([selected]));
+
+    await expect(consumeTrackedBatches('co', 'product', 'warehouse', 48, {}, [
+      { batchId: selected._id, quantity: 24 },
+    ])).rejects.toMatchObject({ code: 'POS_BATCH_ALLOCATION_INVALID' });
+    expect(selected.save).not.toHaveBeenCalled();
   });
 
   test('excludes recalled batches from FEFO sale allocation', async () => {
@@ -125,8 +202,9 @@ describe('shared POS tracked-stock service', () => {
       null,
     );
 
-    expect(savedBatch.qtyOnHand).toBe(1);
-    expect(savedBatch.save).toHaveBeenCalledWith({ session: null });
+    expect(savedBatch.qtyOnHand).toBe(2);
+    expect(savedBatch.save).not.toHaveBeenCalled();
+    expect(mockBatchUpdate).toHaveBeenCalledWith(expect.stringContaining('qty_on_hand = qty_on_hand -'), 1, 'company-1', 'product-1', 'warehouse-1', savedBatch._id, new Date('2026-06-03T08:00:00.000Z'));
     expect(result).toMatchObject({
       quantity: 4,
       totalCost: 25,

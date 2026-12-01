@@ -1,12 +1,55 @@
 const mongoose = require('mongoose');
-const { StockAudit, StockAuditLine } = require('../models/StockAudit');
+const StockAudit = require('../models/StockAudit');
 const Product = require('../models/Product');
 const Warehouse = require('../models/Warehouse');
 const InventoryBatch = require('../models/InventoryBatch');
+const StockBatch = require('../models/StockBatch');
 const StockMovement = require('../models/StockMovement');
+const StockLevel = require('../models/StockLevel');
+const inventoryService = require('../services/inventoryService');
 const JournalService = require('../services/journalService');
 const { runInTransaction } = require('../services/transactionService');
 const { DEFAULT_ACCOUNTS } = require('../constants/chartOfAccounts');
+const { calendarDay, isExpiredOn, isPharmacyProduct, isValidExpiryDate } = require('../services/pharmacyBatchSafetyService');
+
+function auditProductId(line) {
+  return String(line?.product?._id || line?.product?.id || line?.product || line?.productId || '');
+}
+
+function requiresBatchTracking(product) {
+  return String(product?.trackingType || '').toLowerCase() === 'batch'
+    || Boolean(product?.trackBatch)
+    || isPharmacyProduct(product);
+}
+
+function saveCountAndBatchIdentity(line, update, product) {
+  const qtySystem = Number(line.qtySystem || 0);
+  const qtyCounted = Number(update.qtyCounted || 0);
+  if (!Number.isFinite(qtyCounted) || qtyCounted < 0) {
+    throw Object.assign(new Error('Counted stock must be a finite quantity greater than or equal to zero.'), {
+      status: 422,
+      code: 'STOCK_AUDIT_COUNT_INVALID',
+    });
+  }
+  const variance = qtyCounted - qtySystem;
+  line.qtyCounted = String(update.qtyCounted);
+  line.qtyVariance = String(variance);
+  line.varianceValue = (Math.abs(variance) * (Number(line.unitCost) || 0)).toFixed(2);
+
+  if (update.batchNumber !== undefined) line.batchNumber = String(update.batchNumber || '').trim() || null;
+  if (update.lotNumber !== undefined) line.lotNumber = String(update.lotNumber || '').trim() || null;
+  if (update.expiryDate !== undefined) line.expiryDate = update.expiryDate || null;
+
+  if (requiresBatchTracking(product) && variance > 0) {
+    if (!line.batchNumber || line.batchNumber.length > 120
+      || (isPharmacyProduct(product) && !isValidExpiryDate(line.expiryDate))) {
+      throw Object.assign(new Error('A batch number is required for positive variance; Pharmacy products also require a valid expiry date.'), {
+        status: 422,
+        code: 'STOCK_AUDIT_BATCH_REQUIRED',
+      });
+    }
+  }
+}
 
 // @desc    Create and open a new stock audit (status → counting)
 // @route   POST /api/stock-audits
@@ -119,7 +162,7 @@ exports.createStockAudit = async (req, res, next) => {
 
     await audit.populate([
       { path: 'warehouse', select: 'name code' },
-      { path: 'items.product', select: 'name sku' },
+      { path: 'items.product', select: 'name sku trackBatch trackingType customFields' },
       { path: 'createdBy', select: 'name' }
     ]);
 
@@ -185,7 +228,7 @@ exports.getStockAudit = async (req, res, next) => {
       company: companyId
     })
       .populate('warehouse', 'name code')
-      .populate('items.product', 'name sku')
+      .populate('items.product', 'name sku trackBatch trackingType customFields')
       .populate('createdBy', 'name')
       .populate('postedBy', 'name')
       .populate('items.journalEntry');
@@ -233,20 +276,11 @@ exports.bulkUpdateLines = async (req, res, next) => {
     // Update lines
     for (const update of lines) {
       const line = audit.items.find(
-        item => item.product.toString() === update.productId
+        item => auditProductId(item) === String(update.productId)
       );
       if (line) {
-        line.qtyCounted = update.qtyCounted.toString();
-        
-        // Recalculate variance
-        const qtySystem = parseFloat(line.qtySystem) || 0;
-        const qtyCounted = parseFloat(update.qtyCounted) || 0;
-        const variance = qtyCounted - qtySystem;
-        line.qtyVariance = variance.toString();
-        
-        // Calculate variance value
-        const unitCost = parseFloat(line.unitCost) || 0;
-        line.varianceValue = (Math.abs(variance) * unitCost).toFixed(2);
+        const product = await Product.findOne({ _id: update.productId, company: companyId });
+        saveCountAndBatchIdentity(line, update, product);
       }
     }
 
@@ -256,7 +290,7 @@ exports.bulkUpdateLines = async (req, res, next) => {
 
     await audit.populate([
       { path: 'warehouse', select: 'name code' },
-      { path: 'items.product', select: 'name sku' }
+      { path: 'items.product', select: 'name sku trackBatch trackingType customFields' }
     ]);
 
     res.json({
@@ -301,17 +335,8 @@ exports.updateLine = async (req, res, next) => {
 
     // Update
     if (qtyCounted !== undefined) {
-      line.qtyCounted = qtyCounted.toString();
-      
-      // Recalculate variance
-      const qtySystem = parseFloat(line.qtySystem) || 0;
-      const qtyCountedNum = parseFloat(qtyCounted) || 0;
-      const variance = qtyCountedNum - qtySystem;
-      line.qtyVariance = variance.toString();
-      
-      // Calculate variance value
-      const unitCost = parseFloat(line.unitCost) || 0;
-      line.varianceValue = (Math.abs(variance) * unitCost).toFixed(2);
+      const product = await Product.findOne({ _id: auditProductId(line), company: companyId });
+      saveCountAndBatchIdentity(line, { ...req.body, qtyCounted }, product);
     }
     
     if (notes !== undefined) {
@@ -357,7 +382,9 @@ exports.postStockAudit = async (req, res, next) => {
     }
 
     // Validation: All lines must have qty_counted
-    const linesWithoutCount = audit.items.filter(item => !item.qtyCounted);
+    const linesWithoutCount = audit.items.filter(item =>
+      item.qtyCounted === null || item.qtyCounted === undefined || item.qtyCounted === '',
+    );
     if (linesWithoutCount.length > 0) {
       return res.status(422).json({
         success: false,
@@ -406,12 +433,15 @@ exports.postStockAudit = async (req, res, next) => {
           product: product._id,
           type: variance > 0 ? 'in' : 'out',
           reason: movementReason,
-          quantity: mongoose.Types.Decimal128.fromString(Math.abs(variance).toString()),
-          previousStock: mongoose.Types.Decimal128.fromString(prevStock.toString()),
-          newStock: mongoose.Types.Decimal128.fromString(newStock.toString()),
-          unitCost: mongoose.Types.Decimal128.fromString((parseFloat(line.unitCost) || 0).toString()),
-          totalCost: mongoose.Types.Decimal128.fromString(Math.abs(varianceValue).toString()),
+          quantity: String(Math.abs(variance)),
+          previousStock: String(prevStock),
+          newStock: String(newStock),
+          unitCost: String(parseFloat(line.unitCost) || 0),
+          totalCost: String(Math.abs(varianceValue)),
           warehouse: audit.warehouse,
+          batchNumber: variance > 0 ? line.batchNumber : undefined,
+          lotNumber: variance > 0 ? line.lotNumber : undefined,
+          expiryDate: variance > 0 ? line.expiryDate : undefined,
           referenceType: 'stock_audit',
           referenceNumber: audit.referenceNo,
           referenceDocument: audit._id,
@@ -428,41 +458,178 @@ exports.postStockAudit = async (req, res, next) => {
         }
 
         // Step 4: Handle FIFO lots
-        if (productDoc?.trackBatch) {
+        if (productDoc && requiresBatchTracking(productDoc)) {
           if (variance > 0) {
-            // Positive variance: create new lot
-            await InventoryBatch.create([{
+            const batchNumber = String(line.batchNumber || '').trim();
+            const lotNumber = String(line.lotNumber || '').trim() || null;
+            const expiryDate = line.expiryDate ? new Date(line.expiryDate) : null;
+            if (!batchNumber || batchNumber.length > 120
+              || (isPharmacyProduct(productDoc) && !isValidExpiryDate(expiryDate))) {
+              throw Object.assign(new Error('A batch number is required before posting; Pharmacy products also require a valid expiry date.'), {
+                status: 422,
+                code: 'STOCK_AUDIT_BATCH_REQUIRED',
+              });
+            }
+
+            const existingInventoryQuery = InventoryBatch.findOne({
               company: companyId,
               product: product._id,
               warehouse: audit.warehouse,
-              batchNumber: `AUD-${audit.referenceNo}`,
-              quantity: variance,
-              availableQuantity: variance,
-              unitCost: parseFloat(line.unitCost) || 0,
-              totalCost: varianceValue,
-              status: 'active',
-              receivedAt: new Date(),
-              createdBy: req.user.id
-            }], trx ? { session: trx } : undefined);
+              batchNumber,
+              lotNumber,
+              status: { $nin: ['exhausted'] },
+            });
+            const existingInventory = trx ? await existingInventoryQuery.session(trx) : await existingInventoryQuery;
+            if (existingInventory && calendarDay(existingInventory.expiryDate) !== calendarDay(expiryDate)) {
+              throw Object.assign(new Error('This batch number and lot are already recorded with a different expiry date.'), {
+                status: 409,
+                code: 'STOCK_AUDIT_BATCH_EXPIRY_MISMATCH',
+              });
+            }
+            if (existingInventory) {
+              existingInventory.quantity = Number(existingInventory.quantity || 0) + variance;
+              existingInventory.availableQuantity = Number(existingInventory.availableQuantity || 0) + variance;
+              existingInventory.totalCost = Number(existingInventory.totalCost || 0) + variance * (parseFloat(line.unitCost) || 0);
+              existingInventory.status = 'active';
+              await existingInventory.save(trx ? { session: trx } : undefined);
+            } else {
+              await InventoryBatch.create([{
+                company: companyId,
+                product: product._id,
+                warehouse: audit.warehouse,
+                batchNumber,
+                lotNumber,
+                expiryDate,
+                quantity: variance,
+                availableQuantity: variance,
+                reservedQuantity: 0,
+                unitCost: parseFloat(line.unitCost) || 0,
+                totalCost: varianceValue,
+                status: 'active',
+                receivedDate: new Date(),
+                createdBy: req.user.id,
+              }], trx ? { session: trx } : undefined);
+            }
+
+            const existingStockQuery = StockBatch.findOne({
+              company: companyId,
+              product: product._id,
+              warehouse: audit.warehouse,
+              batchNo: batchNumber,
+            });
+            const existingStock = trx ? await existingStockQuery.session(trx) : await existingStockQuery;
+            if (existingStock && (String(existingStock.lotNumber || '') !== String(lotNumber || '')
+              || calendarDay(existingStock.expiryDate) !== calendarDay(expiryDate))) {
+              throw Object.assign(new Error('This batch number is already recorded with a different lot or expiry date.'), {
+                status: 409,
+                code: 'STOCK_AUDIT_BATCH_EXPIRY_MISMATCH',
+              });
+            }
+            const expired = Boolean(expiryDate && isExpiredOn(expiryDate));
+            if (existingStock) {
+              existingStock.qtyReceived = Number(existingStock.qtyReceived || 0) + variance;
+              existingStock.qtyOnHand = Number(existingStock.qtyOnHand || 0) + variance;
+              existingStock.isQuarantined = Boolean(existingStock.isQuarantined || expired);
+              if (expired) existingStock.quarantineReason = 'expired';
+              await existingStock.save(trx ? { session: trx } : undefined);
+            } else {
+              await StockBatch.create([{
+                company: companyId,
+                product: product._id,
+                warehouse: audit.warehouse,
+                batchNo: batchNumber,
+                lotNumber,
+                qtyReceived: variance,
+                qtyOnHand: variance,
+                reservedQuantity: 0,
+                unitCost: parseFloat(line.unitCost) || 0,
+                expiryDate,
+                isQuarantined: expired,
+                quarantineReason: expired ? 'expired' : null,
+                recallStatus: 'active',
+              }], trx ? { session: trx } : undefined);
+            }
           } else {
-            // Negative variance: consume lots FIFO
+            // Reconcile the same lot in both inventory and POS batch ledgers.
             const lots = await InventoryBatch.find({
               company: companyId,
               product: product._id,
               warehouse: audit.warehouse,
               status: { $nin: ['exhausted'] },
               availableQuantity: { $gt: 0 }
-            }).sort({ receivedAt: 1 }).session(trx || undefined);
+            }).sort(productDoc.customFields?.pharmacy ? { expiryDate: 1, receivedDate: 1 } : { receivedDate: 1 }).session(trx || undefined);
 
             let remainingQty = Math.abs(variance);
             for (const lot of lots) {
               if (remainingQty <= 0) break;
               const deductQty = Math.min(lot.availableQuantity, remainingQty);
+              const stockBatchQuery = StockBatch.findOne({
+                company: companyId,
+                product: product._id,
+                warehouse: audit.warehouse,
+                batchNo: lot.batchNumber,
+              });
+              const stockBatch = trx ? await stockBatchQuery.session(trx) : await stockBatchQuery;
+              if (!stockBatch || Number(stockBatch.qtyOnHand || 0) - Number(stockBatch.reservedQuantity || 0) < deductQty) {
+                throw Object.assign(new Error('The stocktake cannot reconcile a batch because the corresponding POS lot is missing or has insufficient unreserved quantity.'), {
+                  status: 409,
+                  code: 'STOCK_AUDIT_BATCH_LEDGER_MISMATCH',
+                });
+              }
+              lot.quantity = Math.max(0, Number(lot.quantity || 0) - deductQty);
               lot.availableQuantity -= deductQty;
+              lot.totalCost = Math.max(0, Number(lot.totalCost || 0) - deductQty * (Number(lot.unitCost || 0)));
               lot.updateStatus();
               await lot.save(trx ? { session: trx } : undefined);
+              stockBatch.qtyOnHand = Number(stockBatch.qtyOnHand || 0) - deductQty;
+              await stockBatch.save(trx ? { session: trx } : undefined);
               remainingQty -= deductQty;
             }
+            if (remainingQty > 0.00005) {
+              throw Object.assign(new Error('The counted stock shortage exceeds the available batch quantities. Reconcile the batch ledger before posting.'), {
+                status: 409,
+                code: 'STOCK_AUDIT_BATCH_LEDGER_MISMATCH',
+              });
+            }
+          }
+        }
+
+        if (productDoc) {
+          const unitCost = Number(line.unitCost) || 0;
+          const stockLevel = await StockLevel.getOrCreate(companyId, product._id, audit.warehouse);
+          const previousWarehouseQty = Number(stockLevel.qty_on_hand || 0);
+          const nextWarehouseQty = Math.max(0, previousWarehouseQty + variance);
+          const reservedWarehouseQty = Number(stockLevel.qty_reserved || 0);
+          if (nextWarehouseQty < reservedWarehouseQty) {
+            throw Object.assign(new Error('The stocktake count is below stock already reserved for sales. Resolve those reservations before posting.'), {
+              status: 409,
+              code: 'STOCK_AUDIT_RESERVED_STOCK_CONFLICT',
+            });
+          }
+          const previousWarehouseValue = previousWarehouseQty * Number(stockLevel.avg_cost || 0);
+          stockLevel.qty_on_hand = nextWarehouseQty;
+          stockLevel.avg_cost = variance > 0 && nextWarehouseQty > 0
+            ? (previousWarehouseValue + variance * unitCost) / nextWarehouseQty
+            : nextWarehouseQty > 0 ? Number(stockLevel.avg_cost || 0) : unitCost;
+          stockLevel.total_value = nextWarehouseQty * Number(stockLevel.avg_cost || 0);
+          stockLevel.last_movement_at = new Date();
+          stockLevel.last_movement_type = variance > 0 ? 'adjustment_positive' : 'adjustment_negative';
+          await stockLevel.save(trx ? { session: trx } : undefined);
+
+          if (variance > 0) {
+            await inventoryService.createLayer(
+              companyId,
+              product._id,
+              variance,
+              unitCost,
+              { sourceType: 'stock_audit', sourceId: audit._id },
+              { session: trx || null, userId: req.user.id, warehouse: audit.warehouse },
+            );
+          } else {
+            await inventoryService.reduceLayers(companyId, product._id, Math.abs(variance), {
+              session: trx || null,
+              warehouse: audit.warehouse,
+            });
           }
         }
 

@@ -5,6 +5,10 @@ const { normalizeSettings } = require('./posPharmacySettingsService');
 const { writePosAuditLog, requestIp } = require('./posAuditService');
 const { permissionsForUser } = require('../middleware/posAuthMiddleware');
 const { getPosSessionPermissionCandidates } = require('../utils/posPermissionCompatibility');
+const { isRegisteredPharmacist } = require('./pharmacyProfessionalService');
+const { recordControlledDispenseEntries } = require('./pharmacyControlledLedgerService');
+const { evaluatePharmacyClinicalSafety } = require('./pharmacyClinicalSafetyService');
+const { controlledMedicineAuthorized } = require('./pharmacyBranchProfileService');
 
 function checkoutError(statusCode, code, message) {
   return Object.assign(new Error(message), { statusCode, code });
@@ -69,6 +73,7 @@ async function validateAndRecordPharmacyCheckout({
   req,
   companyId,
   register,
+  warehouseId,
   items,
   invoiceId,
   pending = false,
@@ -189,6 +194,10 @@ async function validateAndRecordPharmacyCheckout({
       'A pharmacist with dispensing permission must complete prescription checkouts.',
     );
   }
+  const dispensingPharmacist = await isRegisteredPharmacist(client, String(companyId), userId);
+  if (dispensingPharmacist.failure) {
+    throw checkoutError(403, dispensingPharmacist.failure.code, dispensingPharmacist.failure.message);
+  }
 
   const controlledReference = text(req.body?.pharmacyControlledReference, 120);
   const settings = normalizeSettings(settingsRow?.posPharmacySettings);
@@ -224,11 +233,33 @@ async function validateAndRecordPharmacyCheckout({
     if (String(prescription.patientId) !== group.patientId) {
       throw checkoutError(409, 'PHARMACY_PATIENT_MISMATCH', 'The selected patient does not match this prescription.');
     }
+    const safety = await evaluatePharmacyClinicalSafety({
+      client,
+      companyId: String(companyId),
+      registerId,
+      patientId: prescription.patientId,
+      lines: prescription.lines,
+    });
+    if (!fill.safetyAcknowledgedAt || fill.safetyCheckHash !== safety.checkHash) {
+      throw checkoutError(
+        409,
+        'PHARMACY_SAFETY_REVIEW_REQUIRED',
+        'Patient safety information or interaction rules changed after review. A registered pharmacist must review and acknowledge the current prompts before checkout.',
+      );
+    }
     if (!['approved', 'partially_dispensed'].includes(fill.status)) {
       throw checkoutError(
         409,
         'PHARMACY_DISPENSE_NOT_APPROVED',
         'This prescription must be approved and not held, rejected, expired, or cancelled before checkout.',
+      );
+    }
+    const reviewingPharmacist = await isRegisteredPharmacist(client, String(companyId), fill.reviewedById);
+    if (reviewingPharmacist.failure) {
+      throw checkoutError(
+        403,
+        'PHARMACY_REVIEWER_REGISTRATION_INVALID',
+        'The pharmacist who approved this prescription is no longer registered or has an expired licence. Have a registered pharmacist review it again.',
       );
     }
     if (dateOnly(prescription.expiryDate) < today) {
@@ -279,7 +310,7 @@ async function validateAndRecordPharmacyCheckout({
   }
 
   if (hasControlled) {
-    if (!settings.profile.controlledMedicineAuthorized) {
+    if (!(await controlledMedicineAuthorized(client, String(companyId), String(register?.branchId || ''), settings.profile.controlledMedicineAuthorized))) {
       throw checkoutError(
         403,
         'PHARMACY_CONTROLLED_NOT_AUTHORIZED',
@@ -319,6 +350,17 @@ async function validateAndRecordPharmacyCheckout({
     }
 
     const dispenseId = generateObjectId();
+    const dispenseLineData = selectedLines.map((requested) => ({
+      id: generateObjectId(),
+      fillId: fill.id,
+      prescriptionLineId: requested.line.id,
+      quantity: quantityString(requested.quantity),
+      suppliedProductId: requested.product.id,
+      suppliedProductName: requested.product.name,
+      substitutionReason: requested.product.id === requested.line.productId
+        ? null
+        : requested.substitutionReason,
+    }));
     const created = await client.pharmacyDispense.create({
       data: {
         id: dispenseId,
@@ -330,19 +372,26 @@ async function validateAndRecordPharmacyCheckout({
         dispensingUserId: userId,
         controlledReference: hasControlled ? controlledReference : null,
         lines: {
-          create: selectedLines.map((requested) => ({
-            id: generateObjectId(),
-            fillId: fill.id,
-            prescriptionLineId: requested.line.id,
-            quantity: quantityString(requested.quantity),
-            suppliedProductId: requested.product.id,
-            suppliedProductName: requested.product.name,
-            substitutionReason: requested.product.id === requested.line.productId
-              ? null
-              : requested.substitutionReason,
-          })),
+          create: dispenseLineData,
         },
       },
+    });
+    await recordControlledDispenseEntries(client, {
+      companyId: String(companyId),
+      registerId,
+      warehouseId: String(warehouseId || ''),
+      userId,
+      dispenseId: created.id,
+      prescription,
+      controlledReference,
+      dispenseLines: selectedLines.map((requested, index) => ({
+        dispenseLineId: dispenseLineData[index].id,
+        productId: requested.product.id,
+        productName: requested.product.name,
+        prescriptionLineId: requested.line.id,
+        quantity: requested.quantity,
+        controlled: Boolean(requested.line.controlled || requested.medicine.controlled),
+      })),
     });
     const complete = prescription.lines.every((line) =>
       (nextTotals.get(line.id) || 0) >= quantityUnits(line.prescribedQuantity));

@@ -149,6 +149,132 @@ describe('Restaurant inventory commitments', () => {
     });
   });
 
+  test('commits additional modifier consumption per sold menu item', async () => {
+    const tx = createTx({
+      menuItems: [menuItem()],
+      products: [{ id: STOCK_PRODUCT_ID, name: 'Cheese', unit: 'g', isStockable: true }],
+    });
+
+    await inventoryService.prepareRoundCommitments(tx, {
+      companyId: COMPANY_ID,
+      order,
+      items: [orderItem({
+        quantity: 2,
+        modifierStockEffects: [{
+          productId: STOCK_PRODUCT_ID,
+          effectType: 'consume',
+          quantity: '15',
+          unitCode: 'base',
+        }],
+      })],
+      actor: { userId: '6'.repeat(24), permissions: [] },
+    });
+
+    expect(tx.createdCommitments).toHaveLength(1);
+    expect(tx.createdCommitments[0]).toMatchObject({
+      productId: STOCK_PRODUCT_ID,
+      sourceType: 'recipe',
+      quantity: '30',
+    });
+  });
+
+  test('converts modifier purchase units to base stock units', async () => {
+    const tx = createTx({
+      menuItems: [menuItem()],
+      products: [{
+        id: STOCK_PRODUCT_ID,
+        name: 'Spirit',
+        unit: 'ml',
+        isStockable: true,
+        customFields: {
+          purchaseUnits: [{ code: 'bottle_750', label: '750 ml bottle', baseQuantity: 750 }],
+        },
+      }],
+    });
+
+    await inventoryService.prepareRoundCommitments(tx, {
+      companyId: COMPANY_ID,
+      order,
+      items: [orderItem({
+        quantity: 2,
+        modifierStockEffects: [{
+          productId: STOCK_PRODUCT_ID,
+          effectType: 'consume',
+          quantity: '1',
+          unitCode: 'bottle_750',
+        }],
+      })],
+      actor: { userId: '6'.repeat(24), permissions: [] },
+    });
+
+    expect(tx.createdCommitments[0]).toMatchObject({
+      productId: STOCK_PRODUCT_ID,
+      quantity: '1500',
+    });
+  });
+
+  test('subtracts modifier removals from the base recipe before committing stock', async () => {
+    const tx = createTx({
+      menuItems: [menuItem()],
+      recipes: [{
+        menuItemId: menuItem().id,
+        productId: STOCK_PRODUCT_ID,
+        quantity: 100,
+        unitCode: 'base',
+      }],
+      products: [{ id: STOCK_PRODUCT_ID, name: 'Cheese', unit: 'g', isStockable: true }],
+    });
+
+    await inventoryService.prepareRoundCommitments(tx, {
+      companyId: COMPANY_ID,
+      order,
+      items: [orderItem({
+        quantity: 2,
+        modifierStockEffects: [{
+          productId: STOCK_PRODUCT_ID,
+          effectType: 'remove',
+          quantity: '25',
+          unitCode: 'base',
+        }],
+      })],
+      actor: { userId: '6'.repeat(24), permissions: [] },
+    });
+
+    expect(tx.createdCommitments).toHaveLength(1);
+    expect(tx.createdCommitments[0]).toMatchObject({
+      productId: STOCK_PRODUCT_ID,
+      quantity: '150',
+    });
+  });
+
+  test('rejects modifier removals that exceed the base recipe quantity', async () => {
+    const tx = createTx({
+      menuItems: [menuItem()],
+      recipes: [{
+        menuItemId: menuItem().id,
+        productId: STOCK_PRODUCT_ID,
+        quantity: 20,
+        unitCode: 'base',
+      }],
+      products: [{ id: STOCK_PRODUCT_ID, name: 'Cheese', unit: 'g', isStockable: true }],
+    });
+
+    await expect(inventoryService.prepareRoundCommitments(tx, {
+      companyId: COMPANY_ID,
+      order,
+      items: [orderItem({
+        modifierStockEffects: [{
+          productId: STOCK_PRODUCT_ID,
+          effectType: 'remove',
+          quantity: '25',
+          unitCode: 'base',
+        }],
+      })],
+      actor: { userId: '6'.repeat(24), permissions: [] },
+    })).rejects.toMatchObject({ code: 'RESTAURANT_MODIFIER_REMOVAL_EXCEEDS_RECIPE' });
+    expect(tx.restaurantStockCommitment.create).not.toHaveBeenCalled();
+  });
+
   test('converts single and double pours from the same ml stock and preserves partial-bottle quantities', async () => {
     const single = menuItem({
       id: '7'.repeat(24),
@@ -288,7 +414,83 @@ describe('Restaurant inventory commitments', () => {
     }
   });
 
-  test('blocks packaged goods with insufficient stock when EBM is enabled', async () => {
+  test.each([
+    ['block', true],
+    ['warn', false],
+    ['require_manager', false],
+  ])('reports a live recipe shortage as blocking only for %s mode', async (mode, blocksOrder) => {
+    const menuItemDto = {
+      id: ITEM_ID,
+      productId: MENU_PRODUCT_ID,
+      stationId: 'bar',
+      stockMode: 'recipe',
+      classification: null,
+      barMeasure: null,
+      recipeIngredients: [{
+        productId: STOCK_PRODUCT_ID,
+        quantity: '2',
+        unitCode: 'base',
+      }],
+    };
+    const db = {
+      posRegister: { findFirst: jest.fn().mockResolvedValue({ branchId: WAREHOUSE_ID }) },
+      product: { findMany: jest.fn().mockResolvedValue([{
+        id: STOCK_PRODUCT_ID,
+        name: 'Spirit',
+        unit: 'ml',
+        customFields: null,
+        isStockable: true,
+      }]) },
+      stockLevel: { findMany: jest.fn().mockResolvedValue([{
+        productId: STOCK_PRODUCT_ID,
+        warehouseId: WAREHOUSE_ID,
+        qtyOnHand: 1,
+        qtyReserved: 0,
+      }]) },
+    };
+
+    const [result] = await inventoryService.getMenuStockAvailability(db, {
+      companyId: COMPANY_ID,
+      registerId: REGISTER_ID,
+      menuItems: [menuItemDto],
+      inventorySettings: { recipeShortageMode: mode, stationWarehouseOverrides: {} },
+    });
+
+    expect(result.stockAvailability).toEqual({ status: 'shortage', blocksOrder });
+  });
+
+  test('always marks packaged-goods shortages as blocking in the live menu', async () => {
+    const db = {
+      posRegister: { findFirst: jest.fn().mockResolvedValue({ branchId: WAREHOUSE_ID }) },
+      product: { findMany: jest.fn().mockResolvedValue([{
+        id: MENU_PRODUCT_ID,
+        name: 'Bottled drink',
+        unit: 'bottle',
+        customFields: null,
+        isStockable: true,
+      }]) },
+      stockLevel: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+
+    const [result] = await inventoryService.getMenuStockAvailability(db, {
+      companyId: COMPANY_ID,
+      registerId: REGISTER_ID,
+      menuItems: [{
+        id: ITEM_ID,
+        productId: MENU_PRODUCT_ID,
+        stationId: 'bar',
+        stockMode: 'goods',
+        classification: 'goods',
+        barMeasure: null,
+        recipeIngredients: [],
+      }],
+      inventorySettings: { recipeShortageMode: 'warn', stationWarehouseOverrides: {} },
+    });
+
+    expect(result.stockAvailability).toEqual({ status: 'shortage', blocksOrder: true });
+  });
+
+  test('blocks packaged goods with insufficient stock regardless of EBM setting', async () => {
     const tx = createTx({
       onHand: 0,
       menuItems: [menuItem({ stockMode: 'goods' })],
@@ -301,7 +503,73 @@ describe('Restaurant inventory commitments', () => {
       order,
       items: [orderItem()],
       actor: { userId: '6'.repeat(24), permissions: [] },
-    })).rejects.toMatchObject({ code: 'RESTAURANT_EBM_GOODS_STOCK_SHORTAGE' });
+    })).rejects.toMatchObject({ code: 'RESTAURANT_GOODS_STOCK_SHORTAGE' });
+  });
+
+  test('defaults to blocking recipe shortages when no tenant settings exist', async () => {
+    const tx = createTx({
+      onHand: 0,
+      menuItems: [menuItem()],
+      recipes: [{
+        menuItemId: menuItem().id,
+        productId: STOCK_PRODUCT_ID,
+        quantity: 1,
+        unitCode: 'base',
+      }],
+      products: [{ id: STOCK_PRODUCT_ID, name: 'Spirit', unit: 'ml', isStockable: true }],
+    });
+    tx.restaurantInventorySettings.findUnique.mockResolvedValue(null);
+
+    await expect(inventoryService.prepareRoundCommitments(tx, {
+      companyId: COMPANY_ID,
+      order,
+      items: [orderItem()],
+      actor: { userId: '6'.repeat(24), permissions: [] },
+    })).rejects.toMatchObject({ code: 'RESTAURANT_RECIPE_STOCK_SHORTAGE' });
+  });
+
+  test('checks classified goods stock for non-EBM orders with no explicit stock mode', async () => {
+    const tx = createTx({
+      onHand: 0,
+      menuItems: [menuItem({ stockMode: 'none' })],
+      products: [{ id: MENU_PRODUCT_ID, name: 'Packaged tea', unit: 'item', isStockable: true }],
+      ebmEnabled: false,
+    });
+
+    await expect(inventoryService.prepareRoundCommitments(tx, {
+      companyId: COMPANY_ID,
+      order,
+      items: [orderItem({ classification: 'goods' })],
+      actor: { userId: '6'.repeat(24), permissions: [] },
+    })).rejects.toMatchObject({ code: 'RESTAURANT_GOODS_STOCK_SHORTAGE' });
+  });
+
+  test('does not block a classified service on missing recipe stock', async () => {
+    const tx = createTx({
+      onHand: 0,
+      menuItems: [menuItem({ stockMode: 'recipe' })],
+      recipes: [{
+        menuItemId: menuItem().id,
+        productId: STOCK_PRODUCT_ID,
+        quantity: '5',
+        unitCode: 'base',
+      }],
+      products: [{
+        id: STOCK_PRODUCT_ID,
+        name: 'Ingredient',
+        unit: 'unit',
+        isStockable: true,
+        customFields: {},
+      }],
+    });
+
+    await expect(inventoryService.prepareRoundCommitments(tx, {
+      companyId: COMPANY_ID,
+      order,
+      items: [orderItem({ classification: 'service' })],
+      actor: { userId: '6'.repeat(24), permissions: [] },
+    })).resolves.toMatchObject({ warnings: [], commitments: [] });
+    expect(tx.restaurantStockCommitment.create).not.toHaveBeenCalled();
   });
 
   test('refuses stock return for a prepared item and records an unprepared approved return', async () => {

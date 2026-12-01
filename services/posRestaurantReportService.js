@@ -5,10 +5,13 @@ const { listShiftHandoverOrders } = require('./posRestaurantOrderService');
 
 const REPORT_TYPES = new Set([
   'sales-by-item',
+  'sales-by-category',
+  'sales-by-payment-method',
   'open-orders',
   'service-charges',
   'tips',
   'voids',
+  'comps',
   'shifts',
   'sales-by-hour',
   'waiter-performance',
@@ -233,6 +236,81 @@ async function listRestaurantReportRegisters(companyIdValue) {
   });
 }
 
+async function getCompReport(companyId, registerId, dateFilter, from, to) {
+  const orders = await prisma.restaurantOrder.findMany({
+    where: { companyId, registerId },
+    select: { id: true, orderKind: true, tableId: true, tabName: true },
+  });
+  const orderIds = orders.map((order) => order.id);
+  const events = orderIds.length
+    ? await prisma.restaurantOrderEvent.findMany({
+      where: {
+        companyId,
+        orderId: { in: orderIds },
+        eventType: 'SENT_ITEM_COMPED',
+        createdAt: dateFilter,
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: { id: true, orderId: true, actorId: true, createdAt: true, payloadJson: true },
+    })
+    : [];
+  const orderById = new Map(orders.map((order) => [order.id, order]));
+  const tableIds = [...new Set(orders.map((order) => order.tableId).filter(Boolean))];
+  const tables = tableIds.length
+    ? await prisma.restaurantTable.findMany({
+      where: { companyId, id: { in: tableIds } },
+      select: { id: true, name: true },
+    })
+    : [];
+  const tableNameById = new Map(tables.map((table) => [table.id, table.name]));
+  const userIds = [...new Set(events.flatMap((event) => {
+    const payload = payloadObject(event.payloadJson);
+    return [event.actorId, payload.requestedById].filter(Boolean).map(String);
+  }))];
+  const users = userIds.length
+    ? await prisma.user.findMany({
+      where: { companyId, id: { in: userIds } },
+      select: { id: true, name: true },
+    })
+    : [];
+  const userNameById = new Map(users.map((user) => [String(user.id), user.name]));
+  const rows = events.map((event) => {
+    const payload = payloadObject(event.payloadJson);
+    const snapshot = payloadObject(payload.snapshot);
+    const item = (Array.isArray(snapshot.items) ? snapshot.items : [])
+      .find((line) => String(line.id) === String(payload.itemId));
+    const order = orderById.get(event.orderId);
+    const quantity = Number(item?.quantity || 0);
+    const modifierAmount = Array.isArray(item?.modifiers)
+      ? item.modifiers.reduce((sum, modifier) => sum + Number(modifier.priceAdjustment || 0), 0)
+      : 0;
+    const waivedSubtotal = Math.max(0, (Number(item?.unitPrice || 0) + modifierAmount) * quantity);
+    return {
+      id: event.id,
+      orderId: event.orderId,
+      orderKind: order?.orderKind || 'unknown',
+      tableName: order?.tableId ? tableNameById.get(order.tableId) || null : null,
+      tabName: order?.tabName || null,
+      name: item?.name || 'Restaurant item',
+      quantity,
+      waivedSubtotal,
+      reason: String(payload.reason || item?.compReason || ''),
+      requestedByName: userNameById.get(String(payload.requestedById || '')) || null,
+      approvedByName: userNameById.get(String(event.actorId || '')) || null,
+      createdAt: event.createdAt,
+    };
+  });
+  return {
+    type: 'comps',
+    from,
+    to,
+    count: rows.length,
+    totalQuantity: rows.reduce((sum, row) => sum + row.quantity, 0),
+    totalValue: rows.reduce((sum, row) => sum + row.waivedSubtotal, 0),
+    rows,
+  };
+}
+
 async function getRestaurantReport({ companyId: companyIdValue, registerId: registerIdValue, type, from, to }) {
   const companyId = String(companyIdValue || '').trim();
   const registerId = String(registerIdValue || '').trim();
@@ -275,7 +353,7 @@ async function getRestaurantReport({ companyId: companyIdValue, registerId: regi
     };
   }
 
-  if (type === 'sales-by-item') {
+  if (type === 'sales-by-item' || type === 'sales-by-category') {
     const registerOrders = await prisma.restaurantOrder.findMany({
       where: { companyId, registerId },
       select: { id: true },
@@ -303,7 +381,7 @@ async function getRestaurantReport({ companyId: companyIdValue, registerId: regi
           })).map((order) => order.id),
         },
       },
-      select: { invoiceId: true },
+      select: { invoiceId: true, lineSnapshot: true },
     });
     const invoiceIds = paidBills.map((bill) => bill.invoiceId).filter(Boolean);
     const invoices = invoiceIds.length
@@ -326,16 +404,58 @@ async function getRestaurantReport({ companyId: companyIdValue, registerId: regi
               description: true,
               qty: true,
               lineTotal: true,
+              isServiceLine: true,
             },
           },
         },
       })
       : [];
     const items = new Map();
+    const categories = new Map();
+    const categoryByInvoiceProduct = new Map();
+    for (const bill of paidBills) {
+      for (const item of snapshotItems(bill)) {
+        if (!bill.invoiceId || !item.productId || (!item.menuCategoryId && !item.menuCategoryName)) continue;
+        categoryByInvoiceProduct.set(`${bill.invoiceId}:${item.productId}`, {
+          id: item.menuCategoryId || null,
+          name: item.menuCategoryName || 'Uncategorized',
+        });
+      }
+    }
+    if (type === 'sales-by-category') {
+      const missingCategoryProductIds = [...new Set(invoices.flatMap((invoice) => invoice.lines
+        .filter((line) => !line.isServiceLine
+          && !categoryByInvoiceProduct.has(`${invoice.id}:${line.productId}`))
+        .map((line) => line.productId)))];
+      const menuItems = missingCategoryProductIds.length
+        ? await prisma.restaurantMenuItem.findMany({
+          where: { companyId, productId: { in: missingCategoryProductIds } },
+          select: {
+            productId: true,
+            restaurantMenuCategoryId: true,
+            restaurantMenuCategory: { select: { name: true } },
+          },
+        })
+        : [];
+      const currentCategoryByProduct = new Map(menuItems.map((item) => [item.productId, {
+        id: item.restaurantMenuCategoryId,
+        name: item.restaurantMenuCategory?.name || 'Uncategorized',
+      }]));
+      for (const invoice of invoices) {
+        for (const line of invoice.lines) {
+          if (line.isServiceLine) continue;
+          const key = `${invoice.id}:${line.productId}`;
+          if (categoryByInvoiceProduct.has(key)) continue;
+          const category = currentCategoryByProduct.get(line.productId) || { id: null, name: 'Uncategorized' };
+          categoryByInvoiceProduct.set(key, category);
+        }
+      }
+    }
     let totalSales = 0;
     for (const invoice of invoices) {
       totalSales += Number(invoice.totalAmount || 0);
       for (const line of invoice.lines) {
+        if (type === 'sales-by-category' && line.isServiceLine) continue;
         const key = `${line.productId}:${line.productName || line.description || ''}`;
         const item = items.get(key) || {
           productId: line.productId,
@@ -346,7 +466,31 @@ async function getRestaurantReport({ companyId: companyIdValue, registerId: regi
         item.quantity += Number(line.qty || 0);
         item.sales += Number(line.lineTotal || 0);
         items.set(key, item);
+        if (type === 'sales-by-category') {
+          const category = categoryByInvoiceProduct.get(`${invoice.id}:${line.productId}`)
+            || { id: null, name: 'Uncategorized' };
+          const categoryKey = `${category.id || 'uncategorized'}:${category.name}`;
+          const categoryRow = categories.get(categoryKey) || {
+            name: category.name,
+            quantity: 0,
+            sales: 0,
+          };
+          categoryRow.quantity += Number(line.qty || 0);
+          categoryRow.sales += Number(line.lineTotal || 0);
+          categories.set(categoryKey, categoryRow);
+        }
       }
+    }
+    if (type === 'sales-by-category') {
+      const rows = [...categories.values()].sort((left, right) => right.sales - left.sales);
+      return {
+        type,
+        from: range.from.toISOString(),
+        to: range.to.toISOString(),
+        invoiceCount: invoices.length,
+        totalSales: rows.reduce((total, row) => total + row.sales, 0),
+        rows,
+      };
     }
     return {
       type,
@@ -358,6 +502,46 @@ async function getRestaurantReport({ companyId: companyIdValue, registerId: regi
       billedTotal: issuedBills.reduce((total, bill) => total + Number(bill.totalAmount || 0), 0),
       items: [...items.values()].sort((left, right) => right.sales - left.sales),
     };
+  }
+
+  if (type === 'sales-by-payment-method') {
+    const data = await loadRestaurantAdvancedData(companyId, register.id, dateFilter);
+    const invoiceIds = data.invoices.map((invoice) => invoice.id);
+    const payments = invoiceIds.length
+      ? await prisma.posPayment.findMany({
+        where: {
+          companyId,
+          registerId,
+          saleId: { in: invoiceIds },
+          status: 'SUCCESS',
+        },
+        select: { saleId: true, method: true, amount: true },
+      })
+      : [];
+    const methods = new Map();
+    for (const payment of payments) {
+      const method = String(payment.method);
+      const row = methods.get(method) || { name: method, paymentCount: 0, invoiceIds: new Set(), sales: 0 };
+      row.paymentCount += 1;
+      row.invoiceIds.add(payment.saleId);
+      row.sales += Number(payment.amount || 0);
+      methods.set(method, row);
+    }
+    const rows = [...methods.values()].map(({ invoiceIds: paidInvoiceIds, ...row }) => ({
+      ...row,
+      invoiceCount: paidInvoiceIds.size,
+    })).sort((left, right) => right.sales - left.sales);
+    return {
+      type,
+      from: range.from.toISOString(),
+      to: range.to.toISOString(),
+      totalSales: rows.reduce((total, row) => total + row.sales, 0),
+      rows,
+    };
+  }
+
+  if (type === 'comps') {
+    return getCompReport(companyId, register.id, dateFilter, range.from.toISOString(), range.to.toISOString());
   }
 
   if ([

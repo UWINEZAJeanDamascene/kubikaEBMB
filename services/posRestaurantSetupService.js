@@ -3,12 +3,15 @@
 const { prisma } = require('../lib/prisma');
 const { generateObjectId } = require('../utils/objectId');
 const { resolvePurchaseUnit, toBaseQuantity } = require('../utils/purchaseUnitRules');
-const { activePromotion, normalizePromotion } = require('./posRestaurantPromotionRules');
+const { normalizePromotion } = require('./posRestaurantPromotionRules');
+const { resolveRestaurantMenuPrice, resolveRestaurantMenuTax } = require('./posRestaurantPricingService');
+const moduleEntitlementService = require('./moduleEntitlementService');
 const { requestIp, writePosAuditLog } = require('./posAuditService');
 
 const DEFAULT_STATIONS = Object.freeze([
   { id: 'kitchen', code: 'KITCHEN', name: 'Kitchen', displayLabel: 'Kitchen screen', isActive: true },
   { id: 'bar', code: 'BAR', name: 'Bar', displayLabel: 'Bar screen', isActive: true },
+  { id: 'grill', code: 'GRILL', name: 'Grill', displayLabel: 'Grill screen', isActive: true },
 ]);
 const MAX_SORT_ORDER = 100000;
 const MAX_PRICE_ADJUSTMENT = 999999999999999;
@@ -25,12 +28,28 @@ function requireCompany(companyId) {
   return normalized;
 }
 
+async function assertRestaurantConfigured(companyId) {
+  const scopedCompanyId = requireCompany(companyId);
+  const register = await prisma.posRegister.findFirst({
+    where: { companyId: scopedCompanyId, isActive: true, systemTillType: 'restaurant' },
+    select: { id: true },
+  });
+  if (!register) {
+    throw setupError('RESTAURANT_REGISTER_REQUIRED', 'Restaurant setup is available only when this company has an active Restaurant POS register.', 403);
+  }
+}
+
 function normalizeName(value, field, maxLength = 100) {
   const name = String(value || '').normalize('NFKC').trim();
   if (!name || name.length > maxLength) {
     throw setupError('RESTAURANT_SETUP_INVALID', `${field} must be between 1 and ${maxLength} characters.`);
   }
   return name;
+}
+
+function normalizeOptionalMenuText(value, field, maxLength) {
+  if (value === undefined || value === null || value === '') return null;
+  return normalizeName(value, field, maxLength);
 }
 
 function normalizeSortOrder(value, fallback = 0) {
@@ -61,10 +80,19 @@ function normalizeStation(value, fallback = 'none') {
   const station = value === null || value === '' || value === undefined
     ? fallback
     : String(value).trim().toLowerCase();
-  if (!['kitchen', 'bar', 'none'].includes(station)) {
-    throw setupError('RESTAURANT_SETUP_INVALID', 'Choose Kitchen, Bar, or no preparation station.');
+  if (!['kitchen', 'bar', 'grill', 'none'].includes(station)) {
+    throw setupError('RESTAURANT_SETUP_INVALID', 'Choose Kitchen, Bar, Grill, or no preparation station.');
   }
   return station;
+}
+
+function normalizePrepTimeMinutes(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const minutes = Number(value);
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 240) {
+    throw setupError('RESTAURANT_PREP_TIME_INVALID', 'Preparation time must be a whole number between 1 and 240 minutes.');
+  }
+  return minutes;
 }
 
 function normalizeStockMode(value, fallback = 'none') {
@@ -93,6 +121,31 @@ function normalizeRecipeIngredients(value) {
     }
     seen.add(productId);
     return { productId, quantity, unitCode };
+  });
+}
+
+function normalizeModifierStockEffects(value) {
+  const effects = value === undefined ? [] : value;
+  if (!Array.isArray(effects) || effects.length > 50) {
+    throw setupError('RESTAURANT_SETUP_INVALID', 'A modifier choice can have up to 50 stock effects.');
+  }
+  const seen = new Set();
+  return effects.map((effect) => {
+    const productId = normalizeId(effect?.productId, 'modifier stock product');
+    const effectType = String(effect?.effectType || '').trim().toLowerCase();
+    const quantityText = String(effect?.quantity ?? '').trim();
+    const unitCode = String(effect?.unitCode || 'base').trim().toLowerCase();
+    const quantity = Number(quantityText);
+    const key = `${productId}:${effectType}`;
+    if (!['consume', 'remove'].includes(effectType)
+      || !/^\d{1,7}(?:\.\d{1,6})?$/.test(quantityText)
+      || !Number.isFinite(quantity) || quantity <= 0 || quantity > 1000000
+      || !/^[a-z0-9_-]{1,24}$/.test(unitCode)
+      || seen.has(key)) {
+      throw setupError('RESTAURANT_SETUP_INVALID', 'Modifier stock effects need a unique stock item, a valid action, and a positive quantity with a valid unit.');
+    }
+    seen.add(key);
+    return { productId, effectType, quantity: quantityText, unitCode };
   });
 }
 
@@ -187,6 +240,193 @@ async function saveRecipeIngredients(tx, companyId, menuItemId, ingredients) {
   }
 }
 
+function normalizeVariants(value) {
+  if (!Array.isArray(value) || value.length > 30) {
+    throw setupError('RESTAURANT_SETUP_INVALID', 'A menu item can have up to 30 size variants.');
+  }
+  const names = new Set();
+  return value.map((variant, index) => {
+    const name = normalizeName(variant?.name, 'Variant name', 120);
+    const key = name.toLocaleLowerCase();
+    const price = normalizeRestaurantPrice(variant?.price);
+    const recipeIngredients = normalizeRecipeIngredients(variant?.recipeIngredients ?? []);
+    if (names.has(key) || price == null) {
+      throw setupError('RESTAURANT_SETUP_INVALID', 'Variant names must be unique and each variant needs an explicit price.');
+    }
+    names.add(key);
+    return {
+      name,
+      price,
+      displayOrder: normalizeSortOrder(variant?.displayOrder, index),
+      isAvailable: normalizeBoolean(variant?.isAvailable, 'Variant availability', true),
+      recipeIngredients,
+    };
+  });
+}
+
+function normalizeComboGroups(value) {
+  if (!Array.isArray(value) || value.length > 20) {
+    throw setupError('RESTAURANT_SETUP_INVALID', 'A combo can have up to 20 component groups.');
+  }
+  const names = new Set();
+  return value.map((group, groupIndex) => {
+    const name = normalizeName(group?.name, 'Combo group name', 120);
+    const key = name.toLocaleLowerCase();
+    const minSelections = Number(group?.minSelections ?? 1);
+    const maxSelections = Number(group?.maxSelections ?? 1);
+    const options = group?.options;
+    if (names.has(key) || !Array.isArray(options) || !options.length || options.length > 50
+      || !Number.isInteger(minSelections) || !Number.isInteger(maxSelections)
+      || minSelections < 0 || maxSelections < minSelections || maxSelections > options.length) {
+      throw setupError('RESTAURANT_SETUP_INVALID', 'Combo groups need unique names, valid selection limits, and at least one component choice.');
+    }
+    names.add(key);
+    const seenOptions = new Set();
+    const normalizedOptions = options.map((option, optionIndex) => {
+      const menuItemId = normalizeId(option?.menuItemId, 'combo component');
+      const quantity = Number(option?.quantity ?? 1);
+      if (seenOptions.has(menuItemId) || !Number.isInteger(quantity) || quantity <= 0 || quantity > 99) {
+        throw setupError('RESTAURANT_SETUP_INVALID', 'Combo component choices must be unique and have a whole-number quantity from 1 to 99.');
+      }
+      seenOptions.add(menuItemId);
+      return {
+        menuItemId,
+        quantity,
+        displayOrder: normalizeSortOrder(option?.displayOrder, optionIndex),
+      };
+    });
+    return {
+      name,
+      minSelections,
+      maxSelections,
+      displayOrder: normalizeSortOrder(group?.displayOrder, groupIndex),
+      options: normalizedOptions,
+    };
+  });
+}
+
+async function saveVariantRecipeIngredients(tx, companyId, variantId, ingredients) {
+  const normalized = normalizeRecipeIngredients(ingredients);
+  if (normalized.length) {
+    const products = await tx.product.findMany({
+      where: {
+        companyId,
+        id: { in: normalized.map((ingredient) => ingredient.productId) },
+        isActive: true,
+        isArchived: false,
+        isStockable: true,
+      },
+      select: { id: true, unit: true, customFields: true },
+    });
+    const productById = new Map(products.map((product) => [product.id, product]));
+    for (const ingredient of normalized) {
+      const product = productById.get(ingredient.productId);
+      if (!product) {
+        throw setupError('RESTAURANT_RECIPE_PRODUCT_NOT_FOUND', 'Every variant recipe ingredient must be an active stock product in this company.', 404);
+      }
+      try {
+        toBaseQuantity(ingredient.quantity, resolvePurchaseUnit(product, ingredient.unitCode));
+      } catch (error) {
+        throw setupError('RESTAURANT_RECIPE_UNIT_INVALID', error.message);
+      }
+    }
+  }
+  for (const ingredient of normalized) {
+    await tx.restaurantMenuVariantRecipeIngredient.create({
+      data: {
+        id: generateObjectId(),
+        companyId,
+        variantId,
+        productId: ingredient.productId,
+        quantity: String(ingredient.quantity),
+        unitCode: ingredient.unitCode,
+      },
+    });
+  }
+}
+
+async function saveMenuVariants(tx, companyId, menuItemId, variants, stockMode, hasBarMeasure) {
+  if ((stockMode === 'recipe' || hasBarMeasure)
+    && variants.some((variant) => variant.recipeIngredients.length === 0)) {
+    throw setupError('RESTAURANT_RECIPE_CONFIGURATION_REQUIRED', 'Every size variant needs its own recipe when the menu item tracks recipe or bar-measure stock.');
+  }
+  if (stockMode === 'goods' && variants.some((variant) => variant.recipeIngredients.length > 0)) {
+    throw setupError('RESTAURANT_SETUP_INVALID', 'Packaged-goods variants cannot also use ingredient recipes.');
+  }
+  await tx.restaurantMenuVariant.deleteMany({ where: { companyId, menuItemId } });
+  for (const variant of variants) {
+    const created = await tx.restaurantMenuVariant.create({
+      data: {
+        id: generateObjectId(),
+        companyId,
+        menuItemId,
+        name: variant.name,
+        price: String(variant.price),
+        displayOrder: variant.displayOrder,
+        isAvailable: variant.isAvailable,
+      },
+    });
+    await saveVariantRecipeIngredients(tx, companyId, created.id, variant.recipeIngredients);
+  }
+}
+
+async function saveComboGroups(tx, companyId, menuItemId, groups) {
+  if (groups.length) {
+    const modifierAssignments = await tx.restaurantMenuItemModifierGroup.findMany({
+      where: { companyId, menuItemId },
+      select: { id: true },
+    });
+    if (modifierAssignments.length) {
+      throw setupError('RESTAURANT_COMBO_INVALID', 'Combo menu items cannot also use item modifiers; configure choices as combo component groups.');
+    }
+  }
+  const componentIds = [...new Set(groups.flatMap((group) => group.options.map((option) => option.menuItemId)))];
+  if (componentIds.includes(menuItemId)) {
+    throw setupError('RESTAURANT_COMBO_INVALID', 'A combo cannot contain itself as a component.');
+  }
+  if (componentIds.length) {
+    const [components, nestedGroups] = await Promise.all([
+      tx.restaurantMenuItem.findMany({
+        where: { companyId, id: { in: componentIds }, isAvailable: true },
+        select: { id: true },
+      }),
+      tx.restaurantMenuComboGroup.findMany({
+        where: { companyId, menuItemId: { in: componentIds } },
+        select: { menuItemId: true },
+      }),
+    ]);
+    if (components.length !== componentIds.length || nestedGroups.length) {
+      throw setupError('RESTAURANT_COMBO_INVALID', 'Combo components must be available menu items and cannot themselves be combos.');
+    }
+  }
+  await tx.restaurantMenuComboGroup.deleteMany({ where: { companyId, menuItemId } });
+  for (const group of groups) {
+    const createdGroup = await tx.restaurantMenuComboGroup.create({
+      data: {
+        id: generateObjectId(),
+        companyId,
+        menuItemId,
+        name: group.name,
+        minSelections: group.minSelections,
+        maxSelections: group.maxSelections,
+        displayOrder: group.displayOrder,
+      },
+    });
+    for (const option of group.options) {
+      await tx.restaurantMenuComboOption.create({
+        data: {
+          id: generateObjectId(),
+          companyId,
+          groupId: createdGroup.id,
+          componentMenuItemId: option.menuItemId,
+          quantity: String(option.quantity),
+          displayOrder: option.displayOrder,
+        },
+      });
+    }
+  }
+}
+
 async function saveMenuPromotions(tx, companyId, menuItemId, promotions) {
   if (!Array.isArray(promotions) || promotions.length > 20) {
     throw setupError('RESTAURANT_SETUP_INVALID', 'A menu item can have up to 20 scheduled promotions.');
@@ -231,6 +471,7 @@ function normalizeOptions(value) {
       priceAdjustment: normalizePriceAdjustment(option.priceDelta ?? option.priceAdjustment),
       displayOrder: normalizeSortOrder(option.sortOrder ?? option.displayOrder, index),
       isAvailable: normalizeBoolean(option.isActive ?? option.isAvailable, 'Modifier choice availability', true),
+      stockEffects: normalizeModifierStockEffects(option.stockEffects),
     };
   });
 }
@@ -279,7 +520,53 @@ function toProduct(product, categoryNames) {
   };
 }
 
-function toModifierGroup(group, options) {
+async function saveModifierStockEffects(tx, companyId, modifierOptionId, effects) {
+  const normalized = normalizeModifierStockEffects(effects);
+  const productIds = [...new Set(normalized.map((effect) => effect.productId))];
+  const products = productIds.length
+    ? await tx.product.findMany({
+      where: {
+        companyId,
+        id: { in: productIds },
+        isActive: true,
+        isArchived: false,
+        isStockable: true,
+      },
+      select: { id: true, unit: true, customFields: true },
+    })
+    : [];
+  const productsById = new Map(products.map((product) => [product.id, product]));
+  for (const effect of normalized) {
+    const product = productsById.get(effect.productId);
+    if (!product) {
+      throw setupError('RESTAURANT_MODIFIER_STOCK_PRODUCT_NOT_FOUND', 'Modifier stock effects must use active, stockable products from this company.', 404);
+    }
+    try {
+      toBaseQuantity(Number(effect.quantity), resolvePurchaseUnit(product, effect.unitCode));
+    } catch (error) {
+      throw setupError('RESTAURANT_MODIFIER_STOCK_UNIT_INVALID', error.message);
+    }
+  }
+
+  await tx.restaurantModifierStockEffect.deleteMany({
+    where: { companyId, modifierOptionId },
+  });
+  for (const effect of normalized) {
+    await tx.restaurantModifierStockEffect.create({
+      data: {
+        id: generateObjectId(),
+        companyId,
+        modifierOptionId,
+        productId: effect.productId,
+        effectType: effect.effectType,
+        quantity: effect.quantity,
+        unitCode: effect.unitCode,
+      },
+    });
+  }
+}
+
+function toModifierGroup(group, options, stockEffectsByOptionId = new Map()) {
   return {
     id: group.id,
     name: group.name,
@@ -297,6 +584,7 @@ function toModifierGroup(group, options) {
         priceDelta: String(option.priceAdjustment),
         sortOrder: option.displayOrder,
         isActive: option.isAvailable,
+        stockEffects: stockEffectsByOptionId.get(option.id) || [],
       })),
   };
 }
@@ -324,27 +612,22 @@ async function findOwned(tx, model, companyId, id, entityName) {
   return row;
 }
 
-async function validateCategory(tx, companyId, categoryId) {
-  const category = await tx.category.findFirst({
-    where: { id: categoryId, companyId, isActive: true },
-    select: { id: true },
-  });
+async function validateMenuCategory(tx, companyId, menuCategoryId) {
   const menuCategory = await tx.restaurantMenuCategory.findFirst({
-    where: { companyId, categoryId, isEnabled: true },
+    where: { id: menuCategoryId, companyId, isEnabled: true },
     select: { id: true },
   });
-  if (!category || !menuCategory) {
-    throw setupError('RESTAURANT_MENU_CATEGORY_NOT_FOUND', 'Enable the product category for the Restaurant menu before adding this item.', 404);
+  if (!menuCategory) {
+    throw setupError('RESTAURANT_MENU_CATEGORY_NOT_FOUND', 'Choose an enabled Restaurant menu section for this item.', 404);
   }
 }
 
 async function validateProduct(tx, companyId, productId) {
   const product = await tx.product.findFirst({
     where: { id: productId, companyId, isActive: true, isArchived: false },
-    select: { id: true, categoryId: true },
+    select: { id: true, categoryId: true, taxCode: true, taxRate: true },
   });
   if (!product) throw setupError('RESTAURANT_PRODUCT_NOT_FOUND', 'Choose an active, non-archived product belonging to this company.', 404);
-  await validateCategory(tx, companyId, product.categoryId);
   const menuItem = await tx.restaurantMenuItem.findFirst({
     where: { companyId, productId },
     select: { id: true },
@@ -353,6 +636,102 @@ async function validateProduct(tx, companyId, productId) {
     throw setupError('RESTAURANT_PRODUCT_ALREADY_ON_MENU', 'This product is already on the Restaurant menu. Edit its existing menu entry instead.', 409);
   }
   return product;
+}
+
+function normalizeRestaurantPrice(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const price = String(value).trim();
+  if (!/^\d{1,15}(?:\.\d{1,4})?$/.test(price) || !Number.isFinite(Number(price))) {
+    throw setupError('RESTAURANT_SETUP_INVALID', 'Restaurant price must be zero or a positive amount with up to 4 decimal places.');
+  }
+  return price;
+}
+
+function normalizeClassification(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const classification = String(value).trim().toLowerCase();
+  if (!['goods', 'service'].includes(classification)) {
+    throw setupError('RESTAURANT_SETUP_INVALID', 'Choose Goods, Service, or unclassified.');
+  }
+  return classification;
+}
+
+function normalizeRestaurantTaxRateId(value) {
+  if (value === undefined || value === null || value === '') return null;
+  return normalizeId(value, 'Restaurant tax class');
+}
+
+async function validateRestaurantTaxOverride(tx, companyId, productId, taxRateId, ebmEnabled) {
+  const taxClass = await tx.taxRate.findFirst({
+    where: {
+      id: taxRateId,
+      companyId,
+      isActive: true,
+      effectiveFrom: { lte: new Date() },
+      OR: [{ effectiveTo: null }, { effectiveTo: { gt: new Date() } }],
+    },
+    select: { id: true, code: true, ratePct: true },
+  });
+  if (!taxClass) {
+    throw setupError('RESTAURANT_TAX_CLASS_INVALID', 'Choose an active Restaurant tax class for this company.', 404);
+  }
+  if (!ebmEnabled) return taxClass;
+
+  const product = await tx.product.findFirst({
+    where: { id: productId, companyId, isActive: true, isArchived: false },
+    select: { id: true, taxCode: true, taxRate: true },
+  });
+  if (!product) {
+    throw setupError('RESTAURANT_PRODUCT_NOT_FOUND', 'The menu product is no longer active in this company.', 404);
+  }
+  const resolvedTax = resolveRestaurantMenuTax({
+    menuItem: { restaurantTaxRateId: taxRateId },
+    product,
+    taxClass,
+    ebmEnabled: true,
+  });
+  if (resolvedTax.taxOverrideStatus !== 'valid') {
+    const error = setupError(
+      'RESTAURANT_TAX_OVERRIDE_EBM_MISMATCH',
+      "This item's tax must match its product tax because fiscal receipts are on. Change the tax on the product instead.",
+      409,
+    );
+    error.taxOverrideDetails = {
+      productId,
+      productTaxCode: product.taxCode == null ? null : String(product.taxCode),
+      productTaxRate: product.taxRate == null ? null : String(product.taxRate),
+      requestedTaxCode: String(taxClass.code),
+      requestedTaxRate: String(taxClass.ratePct),
+    };
+    throw error;
+  }
+  return taxClass;
+}
+
+async function recordRefusedTaxOverride(companyId, menuItemId, taxRateId, error) {
+  const details = error.taxOverrideDetails;
+  if (!details) throw error;
+  try {
+    await prisma.restaurantTaxOverrideIssue.create({
+      data: {
+        id: generateObjectId(),
+        companyId,
+        menuItemId: menuItemId || null,
+        productId: details.productId,
+        requestedTaxRateId: taxRateId,
+        productTaxCode: details.productTaxCode,
+        productTaxRate: details.productTaxRate,
+        requestedTaxCode: details.requestedTaxCode,
+        requestedTaxRate: details.requestedTaxRate,
+      },
+    });
+  } catch (recordError) {
+    throw setupError(
+      'RESTAURANT_TAX_OVERRIDE_AUDIT_FAILED',
+      'The Restaurant tax override was refused, but the setup report could not record the attempt. Contact support before retrying.',
+      500,
+    );
+  }
 }
 
 function normalizeAssignments(value) {
@@ -429,9 +808,10 @@ async function getSetup(companyId, productSearch = '') {
   const scopedCompanyId = requireCompany(companyId);
   const search = String(productSearch || '').trim();
   if (search.length > 100) throw setupError('RESTAURANT_SETUP_INVALID', 'Product search must be 100 characters or fewer.');
+  const ebmEnabled = await moduleEntitlementService.hasModule(scopedCompanyId, 'fiscal.ebm');
 
   return prisma.$transaction(async (tx) => {
-    const [products, categoryRows, categorySettings, menuItems, modifierGroups, modifierOptions, areas] = await Promise.all([
+    const [products, productCategoryRows, menuCategories, menuItems, modifierGroups, modifierOptions, areas, variants, comboGroups, courses, restaurantRegisters] = await Promise.all([
       tx.product.findMany({
         where: {
           companyId: scopedCompanyId,
@@ -458,7 +838,7 @@ async function getSetup(companyId, productSearch = '') {
       }),
       tx.restaurantMenuCategory.findMany({
         where: { companyId: scopedCompanyId },
-        orderBy: [{ displayOrder: 'asc' }, { categoryId: 'asc' }],
+        orderBy: [{ displayOrder: 'asc' }, { name: 'asc' }, { id: 'asc' }],
       }),
       tx.restaurantMenuItem.findMany({
         where: { companyId: scopedCompanyId },
@@ -476,10 +856,40 @@ async function getSetup(companyId, productSearch = '') {
         where: { companyId: scopedCompanyId },
         orderBy: [{ displayOrder: 'asc' }, { name: 'asc' }],
       }),
+      tx.restaurantMenuVariant.findMany({
+        where: { companyId: scopedCompanyId },
+        orderBy: [{ menuItemId: 'asc' }, { displayOrder: 'asc' }, { id: 'asc' }],
+      }),
+      tx.restaurantMenuComboGroup.findMany({
+        where: { companyId: scopedCompanyId },
+        orderBy: [{ menuItemId: 'asc' }, { displayOrder: 'asc' }, { id: 'asc' }],
+      }),
+      tx.restaurantCourse.findMany({
+        where: { companyId: scopedCompanyId },
+        orderBy: [{ displayOrder: 'asc' }, { name: 'asc' }, { id: 'asc' }],
+      }),
+      tx.posRegister.findMany({
+        where: { companyId: scopedCompanyId, isActive: true, systemTillType: 'restaurant' },
+        select: { id: true, name: true },
+        orderBy: [{ name: 'asc' }, { id: 'asc' }],
+      }),
     ]);
 
     const menuItemIds = menuItems.map((item) => item.id);
-    const [recipeIngredients, promotions, company, inventorySettings, warehouses] = await Promise.all([
+    const favoriteRows = menuItemIds.length
+      ? await tx.restaurantRegisterFavorite.findMany({
+        where: { companyId: scopedCompanyId, menuItemId: { in: menuItemIds } },
+        select: { registerId: true, menuItemId: true },
+      })
+      : [];
+    const favoriteRegistersByMenuItemId = new Map();
+    for (const favorite of favoriteRows) {
+      const current = favoriteRegistersByMenuItemId.get(favorite.menuItemId) || [];
+      current.push(favorite.registerId);
+      favoriteRegistersByMenuItemId.set(favorite.menuItemId, current);
+    }
+    const now = new Date();
+    const [recipeIngredients, promotions, company, inventorySettings, warehouses, modifierStockEffects, taxClasses, refusedTaxOverrideIssues, variantRecipeIngredients, comboOptions] = await Promise.all([
       menuItemIds.length
         ? tx.restaurantRecipeIngredient.findMany({
           where: { companyId: scopedCompanyId, menuItemId: { in: menuItemIds } },
@@ -499,10 +909,45 @@ async function getSetup(companyId, productSearch = '') {
         select: { id: true, code: true, name: true, isDefault: true },
         orderBy: [{ isDefault: 'desc' }, { name: 'asc' }],
       }),
+      modifierOptions.length
+        ? tx.restaurantModifierStockEffect.findMany({
+          where: { companyId: scopedCompanyId, modifierOptionId: { in: modifierOptions.map((option) => option.id) } },
+          orderBy: [{ modifierOptionId: 'asc' }, { productId: 'asc' }, { effectType: 'asc' }],
+        })
+        : [],
+      tx.taxRate.findMany({
+        where: {
+          companyId: scopedCompanyId,
+          isActive: true,
+          effectiveFrom: { lte: now },
+          OR: [{ effectiveTo: null }, { effectiveTo: { gt: now } }],
+        },
+        select: { id: true, name: true, code: true, ratePct: true },
+        orderBy: [{ code: 'asc' }, { effectiveFrom: 'desc' }],
+      }),
+      tx.restaurantTaxOverrideIssue.findMany({
+        where: { companyId: scopedCompanyId },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      }),
+      variants.length
+        ? tx.restaurantMenuVariantRecipeIngredient.findMany({
+          where: { companyId: scopedCompanyId, variantId: { in: variants.map((variant) => variant.id) } },
+          orderBy: [{ variantId: 'asc' }, { productId: 'asc' }],
+        })
+        : [],
+      comboGroups.length
+        ? tx.restaurantMenuComboOption.findMany({
+          where: { companyId: scopedCompanyId, groupId: { in: comboGroups.map((group) => group.id) } },
+          orderBy: [{ groupId: 'asc' }, { displayOrder: 'asc' }, { id: 'asc' }],
+        })
+        : [],
     ]);
     const stockProductIds = [...new Set([
       ...menuItems.map((item) => item.barStockProductId).filter(Boolean),
       ...recipeIngredients.map((ingredient) => ingredient.productId),
+      ...variantRecipeIngredients.map((ingredient) => ingredient.productId),
+      ...modifierStockEffects.map((effect) => effect.productId),
     ])];
     const menuProductIds = [...new Set([...menuItems.map((item) => item.productId), ...stockProductIds])];
     const [menuProducts, assignments, tables] = await Promise.all([
@@ -527,20 +972,36 @@ async function getSetup(companyId, productSearch = '') {
       }),
     ]);
 
-    const categoryNames = new Map(categoryRows.map((category) => [category.id, category.name]));
-    const categorySettingsById = new Map(categorySettings.map((category) => [category.categoryId, category]));
-    const categories = categoryRows.map((category) => {
-      const setting = categorySettingsById.get(category.id);
-      return {
-        id: setting?.id || category.id,
-        categoryId: category.id,
-        name: category.name,
-        sortOrder: setting?.displayOrder || 0,
-        isEnabled: Boolean(setting?.isEnabled),
-        categoryActive: category.isActive,
-      };
-    });
+    const categoryNames = new Map(productCategoryRows.map((category) => [category.id, category.name]));
+    const menuCategoriesById = new Map(menuCategories.map((category) => [category.id, category]));
+    const categories = menuCategories.map((category) => ({
+      id: category.id,
+      name: category.name,
+      sortOrder: category.displayOrder,
+      isEnabled: category.isEnabled,
+    }));
     const productsById = new Map(menuProducts.map((product) => [product.id, product]));
+    const productsByIdForMenu = new Map(products.map((product) => [product.id, product]));
+    const menuProductMap = new Map([...productsByIdForMenu, ...productsById]);
+    const stockEffectsByOptionId = new Map();
+    for (const effect of modifierStockEffects) {
+      const product = productsById.get(effect.productId);
+      if (!product) {
+        throw setupError('RESTAURANT_SETUP_DATA_INCONSISTENT', 'A modifier stock effect refers to a product that is unavailable in this company.', 409);
+      }
+      const effects = stockEffectsByOptionId.get(effect.modifierOptionId) || [];
+      effects.push({
+        productId: effect.productId,
+        productName: product.name,
+        effectType: effect.effectType,
+        quantity: String(effect.quantity),
+        unitCode: effect.unitCode,
+        unit: effect.unitCode === 'base' ? product.unit : (
+          product.customFields?.purchaseUnits?.find((unit) => unit.code === effect.unitCode)?.label || effect.unitCode
+        ),
+      });
+      stockEffectsByOptionId.set(effect.modifierOptionId, effects);
+    }
     const recipesByMenuItemId = new Map();
     for (const ingredient of recipeIngredients) {
       const current = recipesByMenuItemId.get(ingredient.menuItemId) || [];
@@ -559,6 +1020,25 @@ async function getSetup(companyId, productSearch = '') {
         ),
       });
       recipesByMenuItemId.set(ingredient.menuItemId, current);
+    }
+    const variantRecipesById = new Map();
+    for (const ingredient of variantRecipeIngredients) {
+      const current = variantRecipesById.get(ingredient.variantId) || [];
+      const product = productsById.get(ingredient.productId);
+      if (!product) {
+        throw setupError('RESTAURANT_SETUP_DATA_INCONSISTENT', 'A size variant recipe refers to a product that is unavailable in this company.', 409);
+      }
+      current.push({
+        productId: ingredient.productId,
+        productName: product.name,
+        productSku: product.sku,
+        quantity: String(ingredient.quantity),
+        unitCode: ingredient.unitCode,
+        unit: ingredient.unitCode === 'base' ? product.unit : (
+          product.customFields?.purchaseUnits?.find((unit) => unit.code === ingredient.unitCode)?.label || ingredient.unitCode
+        ),
+      });
+      variantRecipesById.set(ingredient.variantId, current);
     }
     const promotionsByMenuItemId = new Map();
     for (const promotion of promotions) {
@@ -580,7 +1060,7 @@ async function getSetup(companyId, productSearch = '') {
     const stockProductById = productsById;
     const groupsById = new Map(modifierGroups.map((group) => [
       group.id,
-      toModifierGroup(group, modifierOptions),
+      toModifierGroup(group, modifierOptions, stockEffectsByOptionId),
     ]));
     const assignmentsByItemId = new Map();
     for (const assignment of assignments) {
@@ -597,6 +1077,60 @@ async function getSetup(companyId, productSearch = '') {
       });
       assignmentsByItemId.set(assignment.menuItemId, current);
     }
+    const variantsByMenuItemId = new Map();
+    for (const variant of variants) {
+      const current = variantsByMenuItemId.get(variant.menuItemId) || [];
+      current.push({
+        id: variant.id,
+        name: variant.name,
+        price: String(variant.price),
+        displayOrder: variant.displayOrder,
+        isAvailable: variant.isAvailable,
+        recipeIngredients: variantRecipesById.get(variant.id) || [],
+      });
+      variantsByMenuItemId.set(variant.menuItemId, current);
+    }
+    const comboOptionsByGroupId = new Map();
+    for (const option of comboOptions) {
+      const current = comboOptionsByGroupId.get(option.groupId) || [];
+      current.push(option);
+      comboOptionsByGroupId.set(option.groupId, current);
+    }
+    const comboGroupsByMenuItemId = new Map();
+    for (const group of comboGroups) {
+      const options = (comboOptionsByGroupId.get(group.id) || []).map((option) => {
+        const component = menuItems.find((item) => item.id === option.componentMenuItemId);
+        const componentProduct = component ? menuProductMap.get(component.productId) : null;
+        if (!component || !componentProduct) {
+          throw setupError('RESTAURANT_SETUP_DATA_INCONSISTENT', 'A combo choice refers to a menu item that is unavailable in this company.', 409);
+        }
+        return {
+          id: option.id,
+          menuItemId: component.id,
+          quantity: String(option.quantity),
+          displayOrder: option.displayOrder,
+          menuItem: {
+            id: component.id,
+            productId: component.productId,
+            name: component.menuName || componentProduct.name,
+            stationId: component.station === 'none' ? null : component.station,
+            prepTimeMinutes: component.prepTimeMinutes ?? null,
+            isAvailable: component.isAvailable,
+            variants: (variantsByMenuItemId.get(component.id) || []).filter((variant) => variant.isAvailable),
+          },
+        };
+      });
+      const current = comboGroupsByMenuItemId.get(group.menuItemId) || [];
+      current.push({
+        id: group.id,
+        name: group.name,
+        minSelections: group.minSelections,
+        maxSelections: group.maxSelections,
+        sortOrder: group.displayOrder,
+        options,
+      });
+      comboGroupsByMenuItemId.set(group.menuItemId, current);
+    }
     const tablesByAreaId = new Map();
     for (const table of tables) {
       const current = tablesByAreaId.get(table.areaId) || [];
@@ -608,17 +1142,20 @@ async function getSetup(companyId, productSearch = '') {
         sortOrder: table.displayOrder,
         state: table.state,
         guestCount: table.guestCount,
+        mergedIntoTableId: table.mergedIntoTableId || null,
       });
       tablesByAreaId.set(table.areaId, current);
     }
-    const productsByIdForMenu = new Map(products.map((product) => [product.id, product]));
-    const menuProductMap = new Map([...productsByIdForMenu, ...productsById]);
+    const taxClassesById = new Map(taxClasses.map((taxClass) => [taxClass.id, taxClass]));
     const menuItemDtos = menuItems.map((item) => {
       const product = menuProductMap.get(item.productId);
       if (!product) {
         throw setupError('RESTAURANT_SETUP_DATA_INCONSISTENT', 'A Restaurant menu item refers to a product that is unavailable in this company.', 409);
       }
-      const categoryName = categoryNames.get(product.categoryId);
+      const menuCategory = menuCategoriesById.get(item.restaurantMenuCategoryId);
+      if (!menuCategory) {
+        throw setupError('RESTAURANT_SETUP_DATA_INCONSISTENT', 'A Restaurant menu item refers to a menu section that is unavailable in this company.', 409);
+      }
       const station = DEFAULT_STATIONS.find((entry) => entry.id === item.station) || null;
       const stockProduct = item.barStockProductId ? stockProductById.get(item.barStockProductId) : null;
       let barServingVolume = item.barServingVolume == null ? null : Number(item.barServingVolume);
@@ -634,22 +1171,40 @@ async function getSetup(companyId, productSearch = '') {
       if (barServingVolume == null && bottleVolume && Number(item.measuresPerBottle) > 0) {
         barServingVolume = bottleVolume / Number(item.measuresPerBottle);
       }
-      const activePrice = activePromotion(
-        promotionsByMenuItemId.get(item.id) || [],
-        Number(product.sellingPrice),
-        new Date(),
-        company?.timezone || 'Africa/Kigali',
-      );
+      const activePrice = resolveRestaurantMenuPrice({
+        menuItem: item,
+        product,
+        promotions: promotionsByMenuItemId.get(item.id) || [],
+        now,
+        timeZone: company?.timezone || 'Africa/Kigali',
+      });
+      const resolvedTax = resolveRestaurantMenuTax({
+        menuItem: item,
+        product,
+        taxClass: taxClassesById.get(item.restaurantTaxRateId),
+        ebmEnabled,
+      });
       return {
         id: item.id,
         productId: item.productId,
-        categoryId: product.categoryId,
+        favoriteRegisterIds: favoriteRegistersByMenuItemId.get(item.id) || [],
+        menuCategoryId: menuCategory.id,
         stationId: item.station === 'none' ? null : item.station,
+        prepTimeMinutes: item.prepTimeMinutes ?? null,
         sortOrder: item.displayOrder,
         isAvailable: item.isAvailable,
         serviceChargeExempt: item.serviceChargeExempt === true,
         isActive: true,
         menuName: item.menuName,
+        menuDescription: item.menuDescription ?? null,
+        restaurantPrice: item.restaurantPrice == null ? null : String(item.restaurantPrice),
+        priceUsesProduct: activePrice.priceSource === 'product',
+        restaurantTaxRateId: item.restaurantTaxRateId || null,
+        taxCode: resolvedTax.taxCode,
+        taxRate: resolvedTax.taxRate == null ? null : String(resolvedTax.taxRate),
+        taxUsesProduct: resolvedTax.taxSource === 'product',
+        taxOverrideStatus: resolvedTax.taxOverrideStatus,
+        classification: item.classification || null,
         stockMode: item.stockMode || 'none',
         barMeasure: item.barStockProductId ? {
           stockProductId: item.barStockProductId,
@@ -676,23 +1231,44 @@ async function getSetup(companyId, productSearch = '') {
         } : null),
         recipeIngredients: recipesByMenuItemId.get(item.id) || [],
         promotions: promotionsByMenuItemId.get(item.id) || [],
-        currentPrice: activePrice.unitPrice,
-        activePromotion: activePrice.promotion,
+        currentPrice: activePrice.currentPrice,
+        activePromotion: activePrice.promotionSnapshot,
         product: toProduct(product, categoryNames),
-        category: { id: product.categoryId, name: categoryName || '' },
+        category: { id: menuCategory.id, name: menuCategory.name },
         station,
         modifierGroups: assignmentsByItemId.get(item.id) || [],
+        variants: variantsByMenuItemId.get(item.id) || [],
+        comboGroups: comboGroupsByMenuItemId.get(item.id) || [],
       };
     });
 
     return {
-      products: products.map((product) => toProduct(product, categoryNames)),
+      products: [...new Map([...products, ...menuProducts].map((product) => [product.id, product])).values()]
+        .map((product) => toProduct(product, categoryNames)),
       companyTimeZone: company?.timezone || 'Africa/Kigali',
       categories,
+      productCategories: productCategoryRows,
       menuItems: menuItemDtos,
+      restaurantRegisters,
+      taxClasses,
+      taxOverrideIssues: menuItemDtos.filter((item) => (
+        item.taxOverrideStatus === 'mismatch' || item.taxOverrideStatus === 'unavailable'
+      )),
+      refusedTaxOverrideIssues: refusedTaxOverrideIssues.map((issue) => ({
+        ...issue,
+        productName: menuProductMap.get(issue.productId)?.name || 'Unavailable product',
+      })),
+      unclassifiedItems: menuItemDtos.filter((item) => !item.classification),
       modifierGroups: modifierGroups.map((group) => groupsById.get(group.id)),
+      courses: courses.map((course) => ({
+        id: course.id,
+        name: course.name,
+        sortOrder: course.displayOrder,
+        isActive: course.isActive,
+      })),
       inventorySettings: {
-        recipeShortageMode: inventorySettings?.recipeShortageMode || 'warn',
+        recipeShortageMode: inventorySettings?.recipeShortageMode || 'block',
+        unclassifiedItemMode: inventorySettings?.unclassifiedItemMode || 'warn',
         stationWarehouseOverrides: inventorySettings?.stationWarehouseOverrides || {},
       },
       warehouses,
@@ -710,34 +1286,30 @@ async function getSetup(companyId, productSearch = '') {
 
 async function createMenuCategory(companyId, body, actor) {
   const scopedCompanyId = requireCompany(companyId);
-  const categoryId = normalizeId(body?.categoryId, 'product category');
+  const name = normalizeName(body?.name, 'Menu section name', 120);
   const displayOrder = normalizeSortOrder(body?.sortOrder);
-  return auditedTransaction(scopedCompanyId, actor, 'category.enabled', 'restaurant_menu_category', null, async (tx) => {
-    const category = await tx.category.findFirst({
-      where: { id: categoryId, companyId: scopedCompanyId, isActive: true },
-      select: { id: true },
-    });
-    if (!category) throw setupError('RESTAURANT_CATEGORY_NOT_FOUND', 'Choose an active product category belonging to this company.', 404);
-    return tx.restaurantMenuCategory.upsert({
-      where: { companyId_categoryId: { companyId: scopedCompanyId, categoryId } },
-      create: {
+  return auditedTransaction(scopedCompanyId, actor, 'menu_category.created', 'restaurant_menu_category', null, async (tx) => (
+    tx.restaurantMenuCategory.create({
+      data: {
         id: generateObjectId(),
         companyId: scopedCompanyId,
-        categoryId,
+        name,
         isEnabled: true,
         displayOrder,
         gridColumns: 4,
       },
-      update: { isEnabled: true, displayOrder },
-    });
-  });
+    })
+  ));
 }
 
 async function updateMenuCategory(companyId, categoryIdValue, body, actor) {
   const scopedCompanyId = requireCompany(companyId);
-  const categoryId = normalizeId(categoryIdValue, 'product category');
+  const menuCategoryId = normalizeId(categoryIdValue, 'menu section');
   const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
   const data = {};
+  if (Object.prototype.hasOwnProperty.call(source, 'name')) {
+    data.name = normalizeName(source.name, 'Menu section name', 120);
+  }
   if (Object.prototype.hasOwnProperty.call(source, 'isEnabled')) {
     data.isEnabled = normalizeBoolean(source.isEnabled, 'Menu category status');
   }
@@ -745,16 +1317,9 @@ async function updateMenuCategory(companyId, categoryIdValue, body, actor) {
     data.displayOrder = normalizeSortOrder(source.sortOrder);
   }
   if (!Object.keys(data).length) throw setupError('RESTAURANT_SETUP_INVALID', 'Provide at least one menu category change.');
-  return auditedTransaction(scopedCompanyId, actor, 'category.updated', 'restaurant_menu_category', categoryId, async (tx) => {
-    const current = await tx.restaurantMenuCategory.findFirst({ where: { companyId: scopedCompanyId, categoryId } });
-    if (!current) throw setupError('RESTAURANT_MENU_CATEGORY_NOT_FOUND', 'Enable this product category for the menu first.', 404);
-    if (data.isEnabled) {
-      const category = await tx.category.findFirst({
-        where: { id: categoryId, companyId: scopedCompanyId, isActive: true },
-        select: { id: true },
-      });
-      if (!category) throw setupError('RESTAURANT_CATEGORY_NOT_FOUND', 'This product category is inactive and cannot be enabled.', 409);
-    }
+  return auditedTransaction(scopedCompanyId, actor, 'menu_category.updated', 'restaurant_menu_category', menuCategoryId, async (tx) => {
+    const current = await tx.restaurantMenuCategory.findFirst({ where: { companyId: scopedCompanyId, id: menuCategoryId } });
+    if (!current) throw setupError('RESTAURANT_MENU_CATEGORY_NOT_FOUND', 'This Restaurant menu section was not found.', 404);
     return tx.restaurantMenuCategory.update({
       where: { companyId_id: { companyId: scopedCompanyId, id: current.id } },
       data,
@@ -762,47 +1327,122 @@ async function updateMenuCategory(companyId, categoryIdValue, body, actor) {
   });
 }
 
+async function bulkAssignCategoryClassification(companyId, body, actor) {
+  const scopedCompanyId = requireCompany(companyId);
+  const categoryId = normalizeId(body?.categoryId, 'product category');
+  const classification = normalizeClassification(body?.classification);
+  if (!classification) {
+    throw setupError('RESTAURANT_SETUP_INVALID', 'Choose Goods or Service for the category assignment.');
+  }
+  return auditedTransaction(
+    scopedCompanyId,
+    actor,
+    'menu_classification.bulk_assigned',
+    'product_category',
+    categoryId,
+    async (tx) => {
+      const category = await tx.category.findFirst({
+        where: { id: categoryId, companyId: scopedCompanyId, isActive: true },
+        select: { id: true },
+      });
+      if (!category) throw setupError('RESTAURANT_CATEGORY_NOT_FOUND', 'Choose an active product category belonging to this company.', 404);
+      const products = await tx.product.findMany({
+        where: { companyId: scopedCompanyId, categoryId, isActive: true, isArchived: false },
+        select: { id: true },
+      });
+      if (!products.length) return { categoryId, classification, updatedCount: 0 };
+      const result = await tx.restaurantMenuItem.updateMany({
+        where: { companyId: scopedCompanyId, productId: { in: products.map((product) => product.id) } },
+        data: { classification },
+      });
+      return { categoryId, classification, updatedCount: result.count };
+    },
+  );
+}
+
 async function createMenuItem(companyId, body, actor) {
   const scopedCompanyId = requireCompany(companyId);
   const productId = normalizeId(body?.productId, 'product');
+  const menuCategoryId = normalizeId(body?.menuCategoryId, 'menu section');
   const station = normalizeStation(body?.stationId ?? body?.station);
+  const prepTimeMinutes = normalizePrepTimeMinutes(body?.prepTimeMinutes);
   const displayOrder = normalizeSortOrder(body?.sortOrder ?? body?.displayOrder);
   const serviceChargeExempt = normalizeBoolean(body?.serviceChargeExempt, 'Service-charge exemption', false);
   const stockMode = normalizeStockMode(body?.stockMode);
+  const restaurantPrice = normalizeRestaurantPrice(body?.restaurantPrice);
+  const restaurantTaxRateId = normalizeRestaurantTaxRateId(body?.restaurantTaxRateId);
+  const classification = normalizeClassification(body?.classification);
+  const menuName = normalizeOptionalMenuText(body?.menuName, 'Menu name', 180);
+  const menuDescription = normalizeOptionalMenuText(body?.menuDescription, 'Menu description', 1000);
   const assignments = body?.modifierGroups ?? [];
+  const variants = normalizeVariants(body?.variants ?? []);
+  const comboGroups = normalizeComboGroups(body?.comboGroups ?? []);
   const recipeIngredients = Object.prototype.hasOwnProperty.call(body || {}, 'recipeIngredients')
     ? normalizeRecipeIngredients(body.recipeIngredients)
     : [];
   if ((stockMode === 'recipe') !== (recipeIngredients.length > 0)) {
     throw setupError('RESTAURANT_RECIPE_CONFIGURATION_REQUIRED', 'Recipe stock mode requires at least one recipe ingredient, and recipe ingredients require recipe stock mode.');
   }
-  return auditedTransaction(scopedCompanyId, actor, 'menu_item.created', 'restaurant_menu_item', null, async (tx) => {
-    await validateProduct(tx, scopedCompanyId, productId);
-    const barMeasure = Object.prototype.hasOwnProperty.call(body || {}, 'barMeasure')
-      ? await normalizeBarMeasure(tx, scopedCompanyId, body.barMeasure)
-      : {};
-    const menuItem = await tx.restaurantMenuItem.create({
-      data: {
-        id: generateObjectId(),
-        companyId: scopedCompanyId,
-        productId,
-        station,
+  try {
+    return await auditedTransaction(scopedCompanyId, actor, 'menu_item.created', 'restaurant_menu_item', null, async (tx) => {
+      await validateProduct(tx, scopedCompanyId, productId);
+      await validateMenuCategory(tx, scopedCompanyId, menuCategoryId);
+      if (restaurantTaxRateId) {
+        const ebmEnabled = await moduleEntitlementService.hasModule(scopedCompanyId, 'fiscal.ebm');
+        await validateRestaurantTaxOverride(tx, scopedCompanyId, productId, restaurantTaxRateId, ebmEnabled);
+      }
+      const barMeasure = Object.prototype.hasOwnProperty.call(body || {}, 'barMeasure')
+        ? await normalizeBarMeasure(tx, scopedCompanyId, body.barMeasure)
+        : {};
+      if (comboGroups.length && (
+        stockMode !== 'none' || recipeIngredients.length || Boolean(barMeasure.barStockProductId)
+      )) {
+        throw setupError('RESTAURANT_COMBO_INVALID', 'A combo parent uses its component recipes; disable direct stock tracking on the combo item.');
+      }
+      const menuItem = await tx.restaurantMenuItem.create({
+        data: {
+          id: generateObjectId(),
+          companyId: scopedCompanyId,
+          productId,
+          restaurantMenuCategoryId: menuCategoryId,
+          restaurantPrice,
+          restaurantTaxRateId,
+          classification,
+          menuName,
+          menuDescription,
+          station,
+          prepTimeMinutes,
+          stockMode,
+          isAvailable: true,
+          displayOrder,
+          serviceChargeExempt,
+          ...barMeasure,
+        },
+      });
+      await saveMenuVariants(
+        tx,
+        scopedCompanyId,
+        menuItem.id,
+        variants,
         stockMode,
-        isAvailable: true,
-        displayOrder,
-        serviceChargeExempt,
-        ...barMeasure,
-      },
+        Boolean(barMeasure.barStockProductId),
+      );
+      await replaceModifierAssignments(tx, scopedCompanyId, menuItem.id, assignments);
+      await saveComboGroups(tx, scopedCompanyId, menuItem.id, comboGroups);
+      if (Object.prototype.hasOwnProperty.call(body || {}, 'recipeIngredients')) {
+        await saveRecipeIngredients(tx, scopedCompanyId, menuItem.id, body.recipeIngredients);
+      }
+      if (Object.prototype.hasOwnProperty.call(body || {}, 'promotions')) {
+        await saveMenuPromotions(tx, scopedCompanyId, menuItem.id, body.promotions);
+      }
+      return menuItem;
     });
-    await replaceModifierAssignments(tx, scopedCompanyId, menuItem.id, assignments);
-    if (Object.prototype.hasOwnProperty.call(body || {}, 'recipeIngredients')) {
-      await saveRecipeIngredients(tx, scopedCompanyId, menuItem.id, body.recipeIngredients);
+  } catch (error) {
+    if (error.code === 'RESTAURANT_TAX_OVERRIDE_EBM_MISMATCH') {
+      await recordRefusedTaxOverride(scopedCompanyId, null, restaurantTaxRateId, error);
     }
-    if (Object.prototype.hasOwnProperty.call(body || {}, 'promotions')) {
-      await saveMenuPromotions(tx, scopedCompanyId, menuItem.id, body.promotions);
-    }
-    return menuItem;
-  });
+    throw error;
+  }
 }
 
 async function updateMenuItem(companyId, menuItemId, body, actor) {
@@ -813,6 +1453,9 @@ async function updateMenuItem(companyId, menuItemId, body, actor) {
   if (Object.prototype.hasOwnProperty.call(source, 'stationId') || Object.prototype.hasOwnProperty.call(source, 'station')) {
     data.station = normalizeStation(source.stationId ?? source.station);
   }
+  if (Object.prototype.hasOwnProperty.call(source, 'prepTimeMinutes')) {
+    data.prepTimeMinutes = normalizePrepTimeMinutes(source.prepTimeMinutes);
+  }
   if (Object.prototype.hasOwnProperty.call(source, 'sortOrder') || Object.prototype.hasOwnProperty.call(source, 'displayOrder')) {
     data.displayOrder = normalizeSortOrder(source.sortOrder ?? source.displayOrder);
   }
@@ -822,27 +1465,90 @@ async function updateMenuItem(companyId, menuItemId, body, actor) {
   if (Object.prototype.hasOwnProperty.call(source, 'serviceChargeExempt')) {
     data.serviceChargeExempt = normalizeBoolean(source.serviceChargeExempt, 'Service-charge exemption');
   }
+  if (Object.prototype.hasOwnProperty.call(source, 'restaurantPrice')) {
+    data.restaurantPrice = normalizeRestaurantPrice(source.restaurantPrice);
+  }
+  if (Object.prototype.hasOwnProperty.call(source, 'restaurantTaxRateId')) {
+    data.restaurantTaxRateId = normalizeRestaurantTaxRateId(source.restaurantTaxRateId);
+  }
+  if (Object.prototype.hasOwnProperty.call(source, 'classification')) {
+    data.classification = normalizeClassification(source.classification);
+  }
+  if (Object.prototype.hasOwnProperty.call(source, 'menuCategoryId')) {
+    data.restaurantMenuCategoryId = normalizeId(source.menuCategoryId, 'menu section');
+  }
   if (Object.prototype.hasOwnProperty.call(source, 'stockMode')) {
     data.stockMode = normalizeStockMode(source.stockMode);
   }
   if (Object.prototype.hasOwnProperty.call(source, 'menuName')) {
-    const name = source.menuName === null || source.menuName === '' ? null : normalizeName(source.menuName, 'Menu name', 180);
-    data.menuName = name;
+    data.menuName = normalizeOptionalMenuText(source.menuName, 'Menu name', 180);
   }
   if (Object.prototype.hasOwnProperty.call(source, 'menuDescription')) {
-    data.menuDescription = source.menuDescription === null || source.menuDescription === ''
-      ? null
-      : String(source.menuDescription).normalize('NFKC').trim();
+    data.menuDescription = normalizeOptionalMenuText(source.menuDescription, 'Menu description', 1000);
   }
   const hasModifierGroups = Object.prototype.hasOwnProperty.call(source, 'modifierGroups');
+  const hasVariants = Object.prototype.hasOwnProperty.call(source, 'variants');
+  const hasComboGroups = Object.prototype.hasOwnProperty.call(source, 'comboGroups');
   const hasBarMeasure = Object.prototype.hasOwnProperty.call(source, 'barMeasure');
   const hasRecipeIngredients = Object.prototype.hasOwnProperty.call(source, 'recipeIngredients');
   const hasPromotions = Object.prototype.hasOwnProperty.call(source, 'promotions');
-  if (!Object.keys(data).length && !hasModifierGroups && !hasBarMeasure && !hasRecipeIngredients && !hasPromotions) {
+  const hasFavoriteRegisters = Object.prototype.hasOwnProperty.call(source, 'favoriteRegisterIds');
+  let favoriteRegisterIds = [];
+  if (hasFavoriteRegisters) {
+    if (!Array.isArray(source.favoriteRegisterIds) || source.favoriteRegisterIds.length > 100) {
+      throw setupError('RESTAURANT_FAVORITE_REGISTERS_INVALID', 'Choose up to 100 Restaurant registers for this favorite item.');
+    }
+    favoriteRegisterIds = [...new Set(source.favoriteRegisterIds.map((registerId) => normalizeId(registerId, 'Restaurant register')))];
+  }
+  if (!Object.keys(data).length && !hasModifierGroups && !hasVariants && !hasComboGroups
+    && !hasBarMeasure && !hasRecipeIngredients && !hasPromotions && !hasFavoriteRegisters) {
     throw setupError('RESTAURANT_SETUP_INVALID', 'Provide at least one menu item change.');
   }
-  return auditedTransaction(scopedCompanyId, actor, 'menu_item.updated', 'restaurant_menu_item', id, async (tx) => {
+  try {
+    return await auditedTransaction(scopedCompanyId, actor, 'menu_item.updated', 'restaurant_menu_item', id, async (tx) => {
     const current = await findOwned(tx, 'restaurantMenuItem', scopedCompanyId, id, 'Menu item');
+    if (hasFavoriteRegisters) {
+      if (favoriteRegisterIds.length && current.station !== 'bar') {
+        throw setupError('RESTAURANT_FAVORITE_ITEM_NOT_BAR', 'Only menu items routed to the Bar can be added to bar favorites.', 400);
+      }
+      const registers = favoriteRegisterIds.length
+        ? await tx.posRegister.findMany({
+          where: {
+            companyId: scopedCompanyId,
+            id: { in: favoriteRegisterIds },
+            isActive: true,
+            systemTillType: 'restaurant',
+          },
+          select: { id: true },
+        })
+        : [];
+      if (registers.length !== favoriteRegisterIds.length) {
+        throw setupError('RESTAURANT_FAVORITE_REGISTERS_INVALID', 'Favorites can be assigned only to active Restaurant registers in this company.', 400);
+      }
+      await tx.restaurantRegisterFavorite.deleteMany({
+        where: { companyId: scopedCompanyId, menuItemId: id },
+      });
+      if (favoriteRegisterIds.length) {
+        await tx.restaurantRegisterFavorite.createMany({
+          data: favoriteRegisterIds.map((registerId) => ({
+            id: generateObjectId(),
+            companyId: scopedCompanyId,
+            registerId,
+            menuItemId: id,
+            createdById: actor?.userId || null,
+          })),
+        });
+      }
+    }
+    if (data.restaurantMenuCategoryId && data.restaurantMenuCategoryId !== current.restaurantMenuCategoryId) {
+      await validateMenuCategory(tx, scopedCompanyId, data.restaurantMenuCategoryId);
+    }
+    if (Object.prototype.hasOwnProperty.call(source, 'restaurantTaxRateId')
+      && data.restaurantTaxRateId
+      && data.restaurantTaxRateId !== current.restaurantTaxRateId) {
+      const ebmEnabled = await moduleEntitlementService.hasModule(scopedCompanyId, 'fiscal.ebm');
+      await validateRestaurantTaxOverride(tx, scopedCompanyId, current.productId, data.restaurantTaxRateId, ebmEnabled);
+    }
     const targetStockMode = data.stockMode || current.stockMode || 'none';
     const recipeCount = hasRecipeIngredients
       ? normalizeRecipeIngredients(source.recipeIngredients).length
@@ -853,6 +1559,27 @@ async function updateMenuItem(companyId, menuItemId, body, actor) {
       throw setupError('RESTAURANT_RECIPE_CONFIGURATION_REQUIRED', 'Recipe stock mode requires at least one recipe ingredient, and recipe ingredients require recipe stock mode.');
     }
     if (hasBarMeasure) Object.assign(data, await normalizeBarMeasure(tx, scopedCompanyId, source.barMeasure));
+    const comboGroupCount = hasComboGroups
+      ? normalizeComboGroups(source.comboGroups).length
+      : await tx.restaurantMenuComboGroup.count({ where: { companyId: scopedCompanyId, menuItemId: id } });
+    const hasTargetBarMeasure = hasBarMeasure
+      ? Boolean(data.barStockProductId)
+      : Boolean(current.barStockProductId);
+    if (comboGroupCount && (
+      targetStockMode !== 'none' || recipeCount > 0 || hasTargetBarMeasure
+    )) {
+      throw setupError('RESTAURANT_COMBO_INVALID', 'A combo parent uses its component recipes; disable direct stock tracking on the combo item.');
+    }
+    if (hasVariants) {
+      await saveMenuVariants(
+        tx,
+        scopedCompanyId,
+        id,
+        normalizeVariants(source.variants),
+        targetStockMode,
+        hasBarMeasure ? Boolean(data.barStockProductId) : Boolean(current.barStockProductId),
+      );
+    }
     const updated = Object.keys(data).length
       ? await tx.restaurantMenuItem.update({
         where: { companyId_id: { companyId: scopedCompanyId, id } },
@@ -860,9 +1587,60 @@ async function updateMenuItem(companyId, menuItemId, body, actor) {
       })
       : current;
     if (hasModifierGroups) await replaceModifierAssignments(tx, scopedCompanyId, id, source.modifierGroups);
+    if (hasComboGroups) {
+      await saveComboGroups(tx, scopedCompanyId, id, normalizeComboGroups(source.comboGroups));
+    }
     if (hasRecipeIngredients) await saveRecipeIngredients(tx, scopedCompanyId, id, source.recipeIngredients);
     if (hasPromotions) await saveMenuPromotions(tx, scopedCompanyId, id, source.promotions);
     return updated;
+    });
+  } catch (error) {
+    if (error.code === 'RESTAURANT_TAX_OVERRIDE_EBM_MISMATCH') {
+      await recordRefusedTaxOverride(scopedCompanyId, id, data.restaurantTaxRateId, error);
+    }
+    throw error;
+  }
+}
+
+async function createCourse(companyId, body, actor) {
+  const scopedCompanyId = requireCompany(companyId);
+  const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const name = normalizeName(source.name, 'Course name', 80);
+  const displayOrder = normalizeSortOrder(source.sortOrder);
+  return auditedTransaction(scopedCompanyId, actor, 'course.created', 'restaurant_course', null, async (tx) => (
+    tx.restaurantCourse.create({
+      data: {
+        id: generateObjectId(),
+        companyId: scopedCompanyId,
+        name,
+        displayOrder,
+        isActive: true,
+      },
+    })
+  ));
+}
+
+async function updateCourse(companyId, courseIdValue, body, actor) {
+  const scopedCompanyId = requireCompany(companyId);
+  const id = normalizeId(courseIdValue, 'course');
+  const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const data = {};
+  if (Object.prototype.hasOwnProperty.call(source, 'name')) {
+    data.name = normalizeName(source.name, 'Course name', 80);
+  }
+  if (Object.prototype.hasOwnProperty.call(source, 'sortOrder')) {
+    data.displayOrder = normalizeSortOrder(source.sortOrder);
+  }
+  if (Object.prototype.hasOwnProperty.call(source, 'isActive')) {
+    data.isActive = normalizeBoolean(source.isActive, 'Course availability');
+  }
+  if (!Object.keys(data).length) {
+    throw setupError('RESTAURANT_SETUP_INVALID', 'Provide at least one course change.');
+  }
+  return auditedTransaction(scopedCompanyId, actor, 'course.updated', 'restaurant_course', id, async (tx) => {
+    const course = await tx.restaurantCourse.findFirst({ where: { id, companyId: scopedCompanyId } });
+    if (!course) throw setupError('RESTAURANT_SETUP_NOT_FOUND', 'The course was not found for this company.', 404);
+    return tx.restaurantCourse.update({ where: { id }, data });
   });
 }
 
@@ -875,13 +1653,19 @@ async function updateInventorySettings(companyId, body, actor) {
   if (mode !== undefined && !['warn', 'require_manager', 'block'].includes(mode)) {
     throw setupError('RESTAURANT_INVENTORY_SETTINGS_INVALID', 'Choose warn, manager approval, or block for recipe stock shortages.');
   }
+  const unclassifiedMode = source.unclassifiedItemMode === undefined
+    ? undefined
+    : String(source.unclassifiedItemMode).trim().toLowerCase();
+  if (unclassifiedMode !== undefined && !['warn', 'block'].includes(unclassifiedMode)) {
+    throw setupError('RESTAURANT_INVENTORY_SETTINGS_INVALID', 'Choose warn or block for menu items without a goods/service classification.');
+  }
   const hasOverrides = Object.prototype.hasOwnProperty.call(source, 'stationWarehouseOverrides');
   let overrides;
   if (hasOverrides) {
     const raw = source.stationWarehouseOverrides;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)
-      || Object.keys(raw).some((station) => !['kitchen', 'bar'].includes(station))) {
-      throw setupError('RESTAURANT_INVENTORY_SETTINGS_INVALID', 'Warehouse overrides may be set only for Kitchen and Bar.');
+      || Object.keys(raw).some((station) => !['kitchen', 'bar', 'grill'].includes(station))) {
+      throw setupError('RESTAURANT_INVENTORY_SETTINGS_INVALID', 'Warehouse overrides may be set only for Kitchen, Bar, and Grill.');
     }
     overrides = {};
     for (const [station, value] of Object.entries(raw)) {
@@ -889,8 +1673,8 @@ async function updateInventorySettings(companyId, body, actor) {
       overrides[station] = normalizeId(value, `${station} warehouse`);
     }
   }
-  if (mode === undefined && !hasOverrides) {
-    throw setupError('RESTAURANT_INVENTORY_SETTINGS_INVALID', 'Provide a shortage mode or station warehouse override.');
+  if (mode === undefined && unclassifiedMode === undefined && !hasOverrides) {
+    throw setupError('RESTAURANT_INVENTORY_SETTINGS_INVALID', 'Provide a shortage mode, classification policy, or station warehouse override.');
   }
   return auditedTransaction(
     scopedCompanyId,
@@ -913,18 +1697,21 @@ async function updateInventorySettings(companyId, body, actor) {
         where: { companyId: scopedCompanyId },
         create: {
           companyId: scopedCompanyId,
-          recipeShortageMode: mode || 'warn',
+          recipeShortageMode: mode || 'block',
+          unclassifiedItemMode: unclassifiedMode || 'warn',
           stationWarehouseOverrides: overrides || {},
           updatedById: actor?.userId || null,
         },
         update: {
           ...(mode !== undefined ? { recipeShortageMode: mode } : {}),
+          ...(unclassifiedMode !== undefined ? { unclassifiedItemMode: unclassifiedMode } : {}),
           ...(overrides ? { stationWarehouseOverrides: overrides } : {}),
           updatedById: actor?.userId || null,
         },
       }).then((updated) => ({
         ...updated,
         recipeShortageMode: mode ?? current?.recipeShortageMode ?? updated.recipeShortageMode,
+        unclassifiedItemMode: unclassifiedMode ?? current?.unclassifiedItemMode ?? updated.unclassifiedItemMode,
         stationWarehouseOverrides: overrides ?? current?.stationWarehouseOverrides ?? updated.stationWarehouseOverrides,
       }));
     },
@@ -949,9 +1736,10 @@ async function createModifierGroup(companyId, body, actor) {
       },
     });
     for (const option of options) {
+      const optionId = generateObjectId();
       await tx.restaurantModifierOption.create({
         data: {
-          id: generateObjectId(),
+          id: optionId,
           companyId: scopedCompanyId,
           groupId: group.id,
           name: option.name,
@@ -960,6 +1748,7 @@ async function createModifierGroup(companyId, body, actor) {
           displayOrder: option.displayOrder,
         },
       });
+      await saveModifierStockEffects(tx, scopedCompanyId, optionId, option.stockEffects);
     }
     return group;
   });
@@ -1007,10 +1796,12 @@ async function updateModifierGroup(companyId, groupId, body, actor) {
             isAvailable: option.isAvailable,
           },
         });
+        await saveModifierStockEffects(tx, scopedCompanyId, option.id, option.stockEffects);
       } else {
+        const optionId = generateObjectId();
         await tx.restaurantModifierOption.create({
           data: {
-            id: generateObjectId(),
+            id: optionId,
             companyId: scopedCompanyId,
             groupId: id,
             name: option.name,
@@ -1019,6 +1810,7 @@ async function updateModifierGroup(companyId, groupId, body, actor) {
             isAvailable: option.isAvailable,
           },
         });
+        await saveModifierStockEffects(tx, scopedCompanyId, optionId, option.stockEffects);
       }
     }
     const removedIds = [...currentIds].filter((optionId) => !submittedIds.has(optionId));
@@ -1144,7 +1936,10 @@ function createActor(req) {
 
 module.exports = {
   DEFAULT_STATIONS,
+  assertRestaurantConfigured,
+  bulkAssignCategoryClassification,
   createActor,
+  createCourse,
   createFloorArea,
   createMenuCategory,
   createMenuItem,
@@ -1156,6 +1951,7 @@ module.exports = {
   updateMenuCategory,
   updateMenuItem,
   updateModifierGroup,
+  updateCourse,
   updateInventorySettings,
   updateTable,
 };

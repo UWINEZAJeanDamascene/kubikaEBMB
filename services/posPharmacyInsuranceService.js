@@ -18,7 +18,7 @@ function moneyCents(value, field, { allowZero = true } = {}) {
   return cents;
 }
 
-function allocateClaimLines(invoiceLines, copayCents, grossCents) {
+function allocateClaimLines(invoiceLines, copayCents, grossCents, formularyItems = null) {
   if (!Array.isArray(invoiceLines) || !invoiceLines.length || grossCents <= 0) {
     throw Object.assign(new Error('The Pharmacy invoice has no valid lines to claim.'), {
       statusCode: 409,
@@ -32,6 +32,38 @@ function allocateClaimLines(invoiceLines, copayCents, grossCents) {
     throw Object.assign(new Error('The invoice line totals do not reconcile with the recorded insurance coverage.'), {
       statusCode: 409,
       code: 'PHARMACY_INSURANCE_INVOICE_TOTAL_MISMATCH',
+    });
+  }
+
+  const claimCents = grossCents - copayCents;
+  if (Array.isArray(formularyItems) && formularyItems.length) {
+    const capByLine = new Map(formularyItems.map((item) => [String(item.invoiceLineId), moneyCents(item.maxCoveredAmount, 'Formulary line limit')]));
+    const caps = lines.map((line) => capByLine.get(String(line.id)) ?? -1);
+    if (caps.some((cap) => cap < 0) || caps.reduce((sum, cap) => sum + cap, 0) < claimCents) {
+      throw Object.assign(new Error('The insurer amount exceeds the saved formulary price limits for this claim.'), {
+        statusCode: 409,
+        code: 'PHARMACY_INSURANCE_FORMULARY_PRICE_LIMIT',
+      });
+    }
+    const totalCap = caps.reduce((sum, cap) => sum + cap, 0);
+    const allocatedClaims = caps.map((cap) => Number((BigInt(claimCents) * BigInt(cap)) / BigInt(totalCap)));
+    let remainder = claimCents - allocatedClaims.reduce((sum, amount) => sum + amount, 0);
+    for (let index = 0; remainder > 0; index = (index + 1) % allocatedClaims.length) {
+      if (allocatedClaims[index] < caps[index]) {
+        allocatedClaims[index] += 1;
+        remainder -= 1;
+      }
+    }
+    return lines.map((line, index) => {
+      const grossAmount = grossByLine[index];
+      const claimAmount = allocatedClaims[index];
+      return {
+        invoiceLineId: String(line.id),
+        quantity: line.qty,
+        grossAmount: (grossAmount / 100).toFixed(2),
+        copayAmount: ((grossAmount - claimAmount) / 100).toFixed(2),
+        claimAmount: (claimAmount / 100).toFixed(2),
+      };
     });
   }
 

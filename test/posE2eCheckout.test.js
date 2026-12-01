@@ -29,6 +29,9 @@ jest.mock('../services/inventoryService', () => ({
   consumeAvailable: jest.fn(),
   reduceLayers: jest.fn(),
 }));
+jest.mock('../services/invoiceBatchAllocationService', () => ({
+  recordInvoiceBatchAllocations: jest.fn().mockResolvedValue([]),
+}));
 jest.mock('../services/journalService', () => ({
   getMappedAccountCode: jest.fn(),
   createDebitLine: jest.fn((account, amount, desc) => ({ accountCode: account, debit: amount, credit: 0, description: desc })),
@@ -111,6 +114,7 @@ const cacheService = require('../services/cacheService');
 const { consumeApproval } = require('../controllers/posManagerApprovalController');
 const { findClaimedRegister } = require('../services/posRegisterService');
 const { writePosAuditLog } = require('../services/posAuditService');
+const { recordInvoiceBatchAllocations } = require('../services/invoiceBatchAllocationService');
 const moduleEntitlementService = require('../services/moduleEntitlementService');
 const posPaymentService = require('../services/posPaymentService');
 const { dbClient } = require('../lib/prisma');
@@ -166,6 +170,9 @@ function checkoutQueryMock(initialImplementation = async () => []) {
     const result = await implementation(sql, ...params);
     if (!result?.length && String(sql).includes('UPDATE pos_receipt_number_allocations')) {
       return [{ id: 'receipt-allocation-1' }];
+    }
+    if (!result?.length && String(sql).includes('UPDATE stock_batches')) {
+      return [{ id: params[4] || 'aaaaaaaaaaaaaaaaaaaaaaaa' }];
     }
     if (!result?.length && String(sql).includes('FROM pos_effective_prices')) {
       return [{ priceListId: null, productId: IDS.product, price: 1000 }];
@@ -2446,13 +2453,22 @@ describe('POS E2E — checkout (sales-legacy)', () => {
 
     expect(res.statusCode).toBe(201);
     expect(res.body.offlineConflictCount).toBe(0);
+    expect(recordInvoiceBatchAllocations).toHaveBeenCalledWith(expect.any(Object), expect.objectContaining({
+      expectedQuantity: 1,
+      allocations: [expect.objectContaining({ batchId, quantity: 1, consumedQuantity: 1 })],
+    }));
     expect(StockBatch.findOne).toHaveBeenCalledWith({
       _id: batchId,
       company: IDS.company,
       product: IDS.product,
       warehouse: IDS.warehouse,
     });
-    expect(batch.qtyOnHand).toBe(4);
+    expect(batch.qtyOnHand).toBe(5);
+    expect(batch.save).not.toHaveBeenCalled();
+    expect(db.$queryRawUnsafe).toHaveBeenCalledWith(
+      expect.stringContaining('is_quarantined = FALSE'),
+      1, IDS.company, IDS.product, IDS.warehouse, batchId, expect.any(Date),
+    );
     expect(StockMovement.insertMany).toHaveBeenCalledWith(
       expect.arrayContaining([expect.objectContaining({ batchNumber: 'LOT-A:1', totalCost: 400 })]),
       expect.objectContaining({ session: null }),
@@ -2586,6 +2602,10 @@ describe('POS E2E — checkout (sales-legacy)', () => {
     }), res, (error) => { throw error; });
 
     expect(res.statusCode).toBe(201);
+    expect(recordInvoiceBatchAllocations).toHaveBeenCalledWith(expect.any(Object), expect.objectContaining({
+      expectedQuantity: 1,
+      allocations: [expect.objectContaining({ batchId, quantity: 1, consumedQuantity: 1 })],
+    }));
     expect(db.stockBatch.findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({
         companyId: IDS.company,

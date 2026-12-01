@@ -85,6 +85,24 @@ describe('Pharmacy Stage 5 prescription and dispensing workflow', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     Object.keys(prisma).forEach((key) => delete prisma[key]);
+    prisma.pharmacyRegisteredPharmacist = {
+      findFirst: jest.fn(({ where }) => Promise.resolve({
+        registrationNumber: `REG-${where.userId}`,
+        licenseExpiresAt: new Date('2099-12-31T00:00:00.000Z'),
+        verifiedAt: new Date('2026-01-01T00:00:00.000Z'),
+        verifiedById: 'tenant-admin-1',
+      })),
+    };
+    prisma.pharmacyPatient = {
+      findFirst: jest.fn().mockResolvedValue({
+        id: 'patient-1',
+        allergies: [],
+        currentMedications: [],
+        allergyHistoryStatus: 'NONE_KNOWN',
+        medicationHistoryStatus: 'NONE_REPORTED',
+      }),
+    };
+    prisma.pharmacyDrugInteractionRule = { findMany: jest.fn().mockResolvedValue([]) };
   });
 
   test('shows duplicate prescription references instead of saving a second prescription', async () => {
@@ -188,6 +206,57 @@ describe('Pharmacy Stage 5 prescription and dispensing workflow', () => {
       userId: context.user.id,
     }), tx);
     expect(res.body.data.currentFill.status).toBe('approved');
+  });
+
+  test('requires a pharmacist acknowledgement for clinical alerts and saves the reviewed safety hash', async () => {
+    const before = prescriptionWithFill('pending_review');
+    before.lines[0].activeIngredients = [{ name: 'Example ingredient', strength: '10 mg' }];
+    const after = prescriptionWithFill('approved');
+    const tx = {
+      pharmacyPrescriptionFill: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      pharmacyPrescription: {
+        update: jest.fn().mockResolvedValue({}),
+        findFirst: jest.fn().mockResolvedValue(after),
+      },
+    };
+    prisma.pharmacyPatient.findFirst.mockResolvedValue({
+      id: 'patient-1',
+      allergies: [{ allergen: 'Example ingredient', reaction: 'Hives', severity: 'SEVERE', status: 'ACTIVE' }],
+      currentMedications: [],
+      allergyHistoryStatus: 'RECORDED',
+      medicationHistoryStatus: 'NONE_REPORTED',
+    });
+    prisma.pharmacyPrescription = { findFirst: jest.fn().mockResolvedValue(before) };
+    prisma.$transaction = jest.fn((callback) => callback(tx));
+
+    const missingAcknowledgement = response();
+    await controller.reviewPrescription(
+      request({ decision: 'approve' }, { prescriptionId: 'prescription-1' }),
+      missingAcknowledgement,
+      jest.fn(),
+    );
+
+    expect(missingAcknowledgement.statusCode).toBe(422);
+    expect(missingAcknowledgement.body.code).toBe('PHARMACY_SAFETY_ACKNOWLEDGEMENT_REQUIRED');
+    expect(tx.pharmacyPrescriptionFill.updateMany).not.toHaveBeenCalled();
+
+    const reviewed = response();
+    await controller.reviewPrescription(
+      request({ decision: 'approve', safetyAcknowledgement: 'Discussed severe allergy risk with patient.' }, { prescriptionId: 'prescription-1' }),
+      reviewed,
+      jest.fn(),
+    );
+
+    expect(tx.pharmacyPrescriptionFill.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        status: 'approved',
+        safetyCheckHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+        safetyAcknowledgedAt: expect.any(Date),
+        safetyAcknowledgedById: context.user.id,
+        safetyAcknowledgement: 'Discussed severe allergy risk with patient.',
+      }),
+    }));
+    expect(reviewed.body.data.currentFill.status).toBe('approved');
   });
 
   test('keeps cancelled prescriptions auditable with a cancellation reason and user', async () => {

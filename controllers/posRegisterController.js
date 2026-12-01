@@ -166,6 +166,22 @@ exports.getPharmacyMode = async (req, res, next) => {
   }
 };
 
+exports.getRestaurantMode = async (req, res, next) => {
+  try {
+    const register = await prisma.posRegister.findFirst({
+      where: {
+        companyId: companyIdFor(req),
+        isActive: true,
+        systemTillType: 'restaurant',
+      },
+      select: { id: true },
+    });
+    return res.json({ success: true, data: { restaurantConfigured: Boolean(register) } });
+  } catch (error) {
+    return next(error);
+  }
+};
+
 exports.createRegister = async (req, res, next) => {
   try {
     const companyId = companyIdFor(req);

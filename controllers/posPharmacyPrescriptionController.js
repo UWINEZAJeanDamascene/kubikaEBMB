@@ -3,7 +3,25 @@
 const { prisma } = require('../lib/prisma');
 const { generateObjectId } = require('../utils/objectId');
 const { normalizeSettings } = require('../services/posPharmacySettingsService');
+const { normalizeMedicine } = require('../services/pharmacyMedicineCatalogService');
 const { requestIp, writePosAuditLog } = require('../services/posAuditService');
+const { isRegisteredPharmacist } = require('../services/pharmacyProfessionalService');
+const { scanFileDetails } = require('../services/pharmacyPrescriptionScanService');
+const { recordControlledDispenseEntries } = require('../services/pharmacyControlledLedgerService');
+const { controlledMedicineAuthorized, getEffectiveBranchProfile } = require('../services/pharmacyBranchProfileService');
+const {
+  decryptClinicalData,
+  encryptClinicalData,
+  normalizePatientLookup,
+  patientIdentityIndexes,
+  patientSearchTokens,
+} = require('../services/pharmacyClinicalDataProtection');
+const {
+  cleanClinicalProfile,
+  cleanInteractionRule,
+  evaluatePharmacyClinicalSafety,
+  saveInteractionRule,
+} = require('../services/pharmacyClinicalSafetyService');
 
 const ALLOWED_STATUSES = new Set([
   'pending_review',
@@ -32,12 +50,13 @@ function contextFor(req) {
   return {
     companyId: String(context.company.id),
     registerId: String(context.register.id),
+    branchId: String(context.register.branchId || ''),
     userId: String(context.user.id),
   };
 }
 
 function sendWorkflowError(res, error) {
-  if (!(error instanceof PharmacyWorkflowError)) return false;
+  if (!(error instanceof PharmacyWorkflowError) && !(error?.status && error?.code)) return false;
   return res.status(error.status).json({
     success: false,
     code: error.code,
@@ -54,6 +73,11 @@ function dateOnly(value) {
 
 function text(value, maximumLength) {
   return typeof value === 'string' ? value.trim().slice(0, maximumLength) : '';
+}
+
+function preventSensitiveCaching(res) {
+  res.setHeader?.('Cache-Control', 'private, no-store');
+  res.setHeader?.('Pragma', 'no-cache');
 }
 
 function quantityUnits(value) {
@@ -76,8 +100,9 @@ function pharmacyFields(product) {
 }
 
 function medicineForSearch(product) {
-  const pharmacy = pharmacyFields(product);
-  if (!pharmacy) return null;
+  const source = pharmacyFields(product);
+  if (!source) return null;
+  const pharmacy = normalizeMedicine(source);
   const status = String(pharmacy.prescriptionStatus || 'OTC').trim().toUpperCase();
   if (!['PRESCRIPTION', 'RESTRICTED'].includes(status)) return null;
   return {
@@ -85,11 +110,29 @@ function medicineForSearch(product) {
     name: product.name,
     sku: product.sku,
     genericName: text(pharmacy.genericName, 180),
+    brandName: text(pharmacy.brandName, 180),
+    manufacturerName: text(pharmacy.manufacturerName, 180),
+    activeIngredients: pharmacy.activeIngredients,
+    atcCode: text(pharmacy.atcCode, 12),
+    atcName: text(pharmacy.atcName, 180),
+    atcLevel: pharmacy.atcLevel,
     strength: text(pharmacy.strength, 80),
     dosageForm: text(pharmacy.dosageForm, 48),
     prescriptionStatus: status,
     controlled: pharmacy.restrictedStatus === true || status === 'RESTRICTED',
   };
+}
+
+function prescriptionIngredients(pharmacy) {
+  const configured = Array.isArray(pharmacy?.activeIngredients)
+    ? pharmacy.activeIngredients.filter((ingredient) => ingredient?.name)
+    : [];
+  if (configured.length) return configured;
+  const names = String(pharmacy?.genericName || '')
+    .split(/\s*(?:\/|\+|&|\band\b)\s*/i)
+    .map((name) => name.trim())
+    .filter(Boolean);
+  return names.map((name) => ({ name, strength: String(pharmacy?.strength || '').trim() }));
 }
 
 function audit(req, context, event, entityType, entityId, metadata, client = prisma) {
@@ -149,12 +192,20 @@ function publicPrescription(prescription) {
       genericName: line.genericName,
       strength: line.strength,
       dosageForm: line.dosageForm,
+      activeIngredients: Array.isArray(line.activeIngredients) ? line.activeIngredients : [],
       prescriptionStatus: line.prescriptionStatus,
       controlled: line.controlled,
       prescribedQuantity: String(line.prescribedQuantity),
       dosageInstructions: line.dosageInstructions,
       substitutionAllowed: line.substitutionAllowed,
     })),
+    scan: prescription.scan ? {
+      fileName: prescription.scan.fileName,
+      mimeType: prescription.scan.mimeType,
+      fileSize: prescription.scan.fileSize,
+      sha256: prescription.scan.sha256,
+      uploadedAt: prescription.scan.uploadedAt,
+    } : null,
     currentFill: fill ? {
       id: fill.id,
       fillNumber: fill.fillNumber,
@@ -162,6 +213,9 @@ function publicPrescription(prescription) {
       reviewedById: fill.reviewedById,
       reviewedAt: fill.reviewedAt,
       reviewNote: fill.reviewNote,
+      safetyCheckHash: fill.safetyCheckHash || null,
+      safetyAcknowledgedAt: fill.safetyAcknowledgedAt || null,
+      safetyAcknowledgedById: fill.safetyAcknowledgedById || null,
       holdReason: fill.holdReason,
       dispensedQuantities: Object.fromEntries([...dispensedQuantities].map(([lineId, units]) =>
         [lineId, quantityString(units)])),
@@ -192,6 +246,7 @@ async function findPrescription(context, prescriptionId, client = prisma) {
           },
         },
       },
+      scan: { select: { fileName: true, mimeType: true, fileSize: true, sha256: true, uploadedAt: true } },
     },
   });
 }
@@ -203,21 +258,30 @@ exports.listPatients = async (req, res, next) => {
     if (query.length < 2) {
       return res.status(400).json({ success: false, code: 'PHARMACY_SEARCH_TOO_SHORT', message: 'Enter at least 2 characters to search patients.' });
     }
+    const normalizedQuery = normalizePatientLookup('fullName', query);
+    const phoneQuery = normalizePatientLookup('phone', query);
+    const nameTokens = patientSearchTokens('fullName', query);
+    const phoneTokens = patientSearchTokens('phone', query);
     const patients = await prisma.pharmacyPatient.findMany({
       where: {
         companyId: context.companyId,
         registerId: context.registerId,
         OR: [
-          { fullName: { contains: query, mode: 'insensitive' } },
           { patientCode: { contains: query, mode: 'insensitive' } },
-          { phone: { contains: query } },
+          ...(nameTokens.length ? [{ fullNameSearchTokens: { hasEvery: nameTokens } }] : []),
+          ...(phoneTokens.length ? [{ phoneSearchTokens: { hasEvery: phoneTokens } }] : []),
         ],
       },
       select: { id: true, patientCode: true, fullName: true, phone: true, dateOfBirth: true },
-      orderBy: { fullName: 'asc' },
+      orderBy: { patientCode: 'asc' },
       take: 30,
     });
-    return res.json({ success: true, data: patients });
+    const filtered = patients.filter((patient) => (
+      normalizePatientLookup('fullName', patient.fullName).includes(normalizedQuery)
+      || (phoneQuery && normalizePatientLookup('phone', patient.phone).includes(phoneQuery))
+      || String(patient.patientCode || '').toLocaleLowerCase().includes(query.toLocaleLowerCase())
+    ));
+    return res.json({ success: true, data: filtered });
   } catch (error) {
     if (sendWorkflowError(res, error)) return;
     return next(error);
@@ -242,12 +306,13 @@ exports.createPatient = async (req, res, next) => {
     }
 
     if (phone) {
+      const { fullNameLookup, phoneLookup } = patientIdentityIndexes({ fullName, phone });
       const duplicate = await prisma.pharmacyPatient.findFirst({
         where: {
           companyId: context.companyId,
           registerId: context.registerId,
-          phone,
-          fullName: { equals: fullName, mode: 'insensitive' },
+          phoneLookup,
+          fullNameLookup,
         },
         select: { id: true, patientCode: true },
       });
@@ -301,6 +366,12 @@ exports.searchPrescriptionProducts = async (req, res, next) => {
           { name: { contains: query, mode: 'insensitive' } },
           { sku: { contains: query, mode: 'insensitive' } },
           { barcode: { contains: query } },
+          { customFields: { path: ['pharmacy', 'searchText'], string_contains: query.toLocaleLowerCase(), mode: 'insensitive' } },
+          { customFields: { path: ['pharmacy', 'genericName'], string_contains: query, mode: 'insensitive' } },
+          { customFields: { path: ['pharmacy', 'brandName'], string_contains: query, mode: 'insensitive' } },
+          { customFields: { path: ['pharmacy', 'manufacturerName'], string_contains: query, mode: 'insensitive' } },
+          { customFields: { path: ['pharmacy', 'atcCode'], string_contains: query.toLocaleUpperCase(), mode: 'insensitive' } },
+          { customFields: { path: ['pharmacy', 'atcName'], string_contains: query, mode: 'insensitive' } },
         ],
       },
       select: { id: true, name: true, sku: true, customFields: true },
@@ -341,6 +412,7 @@ exports.listPrescriptions = async (req, res, next) => {
             },
           },
         },
+        scan: { select: { fileName: true, mimeType: true, fileSize: true, sha256: true, uploadedAt: true } },
       },
       orderBy: { createdAt: 'desc' },
       take: 100,
@@ -452,6 +524,7 @@ exports.createPrescription = async (req, res, next) => {
         genericName,
         strength,
         dosageForm,
+        activeIngredients: prescriptionIngredients(pharmacy),
         prescriptionStatus: medicine.prescriptionStatus,
         controlled: medicine.controlled,
         prescribedQuantity: quantityString(line.quantity),
@@ -521,18 +594,41 @@ exports.reviewPrescription = async (req, res, next) => {
     if (!prescription || !fill) {
       return res.status(404).json({ success: false, code: 'PHARMACY_PRESCRIPTION_NOT_FOUND', message: 'Prescription not found on this Pharmacy register.' });
     }
+    const pharmacist = await isRegisteredPharmacist(prisma, context.companyId, context.userId);
+    if (pharmacist.failure) {
+      return res.status(403).json({ success: false, ...pharmacist.failure });
+    }
     const decision = String(req.body?.decision || '').trim().toLowerCase();
     const reviewNote = text(req.body?.reviewNote, 500);
+    const safetyAcknowledgement = text(req.body?.safetyAcknowledgement, 500);
     if (!['approve', 'reject'].includes(decision)) {
       return res.status(422).json({ success: false, code: 'PHARMACY_REVIEW_INVALID', message: 'Choose approve or reject.' });
     }
     if (decision === 'reject' && reviewNote.length < 3) {
       return res.status(422).json({ success: false, code: 'PHARMACY_REVIEW_NOTE_REQUIRED', message: 'Add a short reason when rejecting a prescription.' });
     }
-    if (!['pending_review', 'on_hold'].includes(fill.status)) {
+    const safetyRefresh = decision === 'approve' && ['approved', 'partially_dispensed'].includes(fill.status);
+    if (!['pending_review', 'on_hold'].includes(fill.status) && !safetyRefresh) {
       return res.status(409).json({ success: false, code: 'PHARMACY_REVIEW_NOT_ALLOWED', message: 'Only a pending or held prescription can be reviewed.' });
     }
-    const status = decision === 'approve' ? 'approved' : 'rejected';
+    const safety = decision === 'approve'
+      ? await evaluatePharmacyClinicalSafety({
+        client: prisma,
+        companyId: context.companyId,
+        registerId: context.registerId,
+        patientId: prescription.patientId,
+        lines: prescription.lines,
+      })
+      : null;
+    if (decision === 'approve' && safety.alerts.length && safetyAcknowledgement.length < 5) {
+      return res.status(422).json({
+        success: false,
+        code: 'PHARMACY_SAFETY_ACKNOWLEDGEMENT_REQUIRED',
+        message: 'Review the patient safety prompts and enter a short pharmacist acknowledgement before approving.',
+        data: { alerts: safety.alerts },
+      });
+    }
+    const status = safetyRefresh ? fill.status : decision === 'approve' ? 'approved' : 'rejected';
     const updated = await prisma.$transaction(async (tx) => {
       const changed = await tx.pharmacyPrescriptionFill.updateMany({
         where: { id: fill.id, companyId: context.companyId, registerId: context.registerId, status: fill.status },
@@ -540,7 +636,13 @@ exports.reviewPrescription = async (req, res, next) => {
           status,
           reviewedById: context.userId,
           reviewedAt: new Date(),
-          reviewNote: reviewNote || null,
+          reviewNote: reviewNote || safetyAcknowledgement || null,
+          ...(decision === 'approve' ? {
+            safetyCheckHash: safety.checkHash,
+            safetyAcknowledgedAt: new Date(),
+            safetyAcknowledgedById: context.userId,
+            safetyAcknowledgement: safetyAcknowledgement || null,
+          } : {}),
         },
       });
       if (changed.count !== 1) throw new PharmacyWorkflowError(409, 'PHARMACY_REVIEW_CONFLICT', 'This prescription changed while you were reviewing it. Refresh and check its current status.');
@@ -551,6 +653,10 @@ exports.reviewPrescription = async (req, res, next) => {
       await audit(req, context, 'PHARMACY_PRESCRIPTION_REVIEWED', 'pharmacy_prescription', prescription.id, {
         fillNumber: fill.fillNumber,
         decision,
+        pharmacistRegistrationNumber: pharmacist.registration.registrationNumber,
+        safetyRefresh,
+        safetyAlertCodes: safety?.alerts.map((alert) => alert.code) || [],
+        safetyAlertsAcknowledged: Boolean(safety && safety.alerts.length),
       }, tx);
       return findPrescription(context, prescription.id, tx);
     });
@@ -685,6 +791,10 @@ exports.recordDispense = async (req, res, next) => {
     if (!['approved', 'partially_dispensed'].includes(fill.status)) {
       return res.status(409).json({ success: false, code: 'PHARMACY_DISPENSE_NOT_APPROVED', message: 'This prescription must be approved and not held, rejected, expired, or cancelled before dispensing.' });
     }
+    const dispensingPharmacist = await isRegisteredPharmacist(prisma, context.companyId, context.userId);
+    if (dispensingPharmacist.failure) {
+      return res.status(403).json({ success: false, ...dispensingPharmacist.failure });
+    }
     if (prescription.expiryDate < new Date(new Date().toISOString().slice(0, 10))) {
       return res.status(409).json({ success: false, code: 'PHARMACY_PRESCRIPTION_EXPIRED', message: 'This prescription has expired and cannot be dispensed.' });
     }
@@ -755,12 +865,20 @@ exports.recordDispense = async (req, res, next) => {
 
     const controlledReference = text(req.body?.controlledReference, 120) || null;
     if (hasControlled) {
+      const reviewingPharmacist = await isRegisteredPharmacist(prisma, context.companyId, fill.reviewedById);
+      if (reviewingPharmacist.failure) {
+        return res.status(403).json({
+          success: false,
+          code: 'PHARMACY_REVIEWER_REGISTRATION_INVALID',
+          message: 'The pharmacist who approved this fill is no longer registered or has an expired licence. Have a registered pharmacist review it again.',
+        });
+      }
       const settingsRow = await prisma.systemSettings.findUnique({
         where: { companyId: context.companyId },
         select: { posPharmacySettings: true },
       });
       const pharmacySettings = normalizeSettings(settingsRow?.posPharmacySettings);
-      if (!pharmacySettings.profile.controlledMedicineAuthorized) {
+      if (!(await controlledMedicineAuthorized(prisma, context.companyId, context.branchId, pharmacySettings.profile.controlledMedicineAuthorized))) {
         return res.status(403).json({ success: false, code: 'PHARMACY_CONTROLLED_NOT_AUTHORIZED', message: 'Controlled medicines are not enabled in the reviewed Pharmacy profile.' });
       }
       if (fill.reviewedById === context.userId) {
@@ -768,6 +886,9 @@ exports.recordDispense = async (req, res, next) => {
       }
       if (!controlledReference || controlledReference.length < 3) {
         return res.status(422).json({ success: false, code: 'PHARMACY_CONTROLLED_REFERENCE_REQUIRED', message: 'Enter the controlled-medicine register reference before dispensing.' });
+      }
+      if (!text(req.body?.warehouseId, 24)) {
+        return res.status(422).json({ success: false, code: 'PHARMACY_CONTROLLED_WAREHOUSE_REQUIRED', message: 'Choose the dispensing warehouse for the controlled-medicine ledger.' });
       }
     }
 
@@ -827,6 +948,26 @@ exports.recordDispense = async (req, res, next) => {
           include: { lines: true },
         },
       });
+      await recordControlledDispenseEntries(tx, {
+        companyId: context.companyId,
+        registerId: context.registerId,
+        warehouseId: text(req.body?.warehouseId, 24),
+        userId: context.userId,
+        dispenseId: created.id,
+        prescription,
+        controlledReference,
+        dispenseLines: (created.lines || []).map((createdLine) => {
+          const requested = selectedLines.find((line) => line.line.id === createdLine.prescriptionLineId);
+          return {
+            dispenseLineId: createdLine.id,
+            productId: createdLine.suppliedProductId,
+            productName: createdLine.suppliedProductName,
+            prescriptionLineId: createdLine.prescriptionLineId,
+            quantity: createdLine.quantity,
+            controlled: Boolean(requested?.line.controlled),
+          };
+        }),
+      });
       const complete = prescription.lines.every((line) =>
         (nextTotals.get(line.id) || 0) >= quantityUnits(line.prescribedQuantity));
       const status = complete ? 'dispensed' : 'partially_dispensed';
@@ -853,6 +994,84 @@ exports.recordDispense = async (req, res, next) => {
   }
 };
 
+exports.uploadPrescriptionScan = async (req, res, next) => {
+  try {
+    const context = contextFor(req);
+    const prescription = await findPrescription(context, req.params?.prescriptionId);
+    if (!prescription) {
+      return res.status(404).json({ success: false, code: 'PHARMACY_PRESCRIPTION_NOT_FOUND', message: 'Prescription not found on this Pharmacy register.' });
+    }
+    let details;
+    try {
+      details = scanFileDetails(req.file);
+    } catch (error) {
+      if (error?.status && error?.code) {
+        return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+      }
+      throw error;
+    }
+    const data = {
+      companyId: context.companyId,
+      registerId: context.registerId,
+      fileName: details.fileName,
+      mimeType: details.mimeType,
+      fileSize: details.fileSize,
+      sha256: details.sha256,
+      content: details.content,
+      uploadedById: context.userId,
+      uploadedAt: new Date(),
+    };
+    const scan = await prisma.$transaction(async (tx) => {
+      const saved = await tx.pharmacyPrescriptionScan.upsert({
+        where: { prescriptionId: prescription.id },
+        create: { prescriptionId: prescription.id, ...data },
+        update: data,
+        select: { fileName: true, mimeType: true, fileSize: true, sha256: true, uploadedAt: true },
+      });
+      await audit(req, context, 'PHARMACY_PRESCRIPTION_SCAN_UPLOADED', 'pharmacy_prescription', prescription.id, {
+        fileName: saved.fileName,
+        mimeType: saved.mimeType,
+        fileSize: saved.fileSize,
+        sha256: saved.sha256,
+      }, tx);
+      return saved;
+    });
+    return res.status(201).json({ success: true, data: { scan } });
+  } catch (error) {
+    if (sendWorkflowError(res, error)) return;
+    return next(error);
+  }
+};
+
+exports.getPrescriptionScan = async (req, res, next) => {
+  try {
+    const context = contextFor(req);
+    const scan = await prisma.pharmacyPrescriptionScan.findFirst({
+      where: {
+        prescriptionId: String(req.params?.prescriptionId || ''),
+        companyId: context.companyId,
+        registerId: context.registerId,
+      },
+      select: { fileName: true, mimeType: true, fileSize: true, content: true },
+    });
+    if (!scan) {
+      return res.status(404).json({ success: false, code: 'PHARMACY_PRESCRIPTION_SCAN_NOT_FOUND', message: 'No prescription scan is attached to this prescription.' });
+    }
+    const safeName = scan.fileName.replace(/[\r\n"\\]/g, '_');
+    const encodedName = encodeURIComponent(scan.fileName).replace(/[!'()*]/g, (character) =>
+      `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+    res.setHeader('Content-Type', scan.mimeType);
+    res.setHeader('Content-Length', String(scan.fileSize));
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"; filename*=UTF-8''${encodedName}`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.send(Buffer.from(scan.content));
+  } catch (error) {
+    if (sendWorkflowError(res, error)) return;
+    return next(error);
+  }
+};
+
 exports.getPrescriptionLabel = async (req, res, next) => {
   try {
     const context = contextFor(req);
@@ -869,9 +1088,15 @@ exports.getPrescriptionLabel = async (req, res, next) => {
       select: { posPharmacySettings: true },
     });
     const pharmacySettings = normalizeSettings(settingsRow?.posPharmacySettings);
+    const branchProfile = await getEffectiveBranchProfile(prisma, context.companyId, context.branchId);
+    const language = String(req.query?.language || 'en').trim().toLowerCase();
+    if (!['en', 'fr', 'rw'].includes(language)) {
+      return res.status(422).json({ success: false, code: 'PHARMACY_LABEL_LANGUAGE_INVALID', message: 'Choose English, French, or Kinyarwanda for this label.' });
+    }
     await audit(req, context, 'PHARMACY_PRESCRIPTION_LABEL_PRINTED', 'pharmacy_prescription', prescription.id, {
       fillNumber: fill.fillNumber,
       lineCount: prescription.lines.length,
+      language,
     });
     const dispensedLines = new Map();
     for (const dispense of fill.dispenses || []) {
@@ -891,13 +1116,14 @@ exports.getPrescriptionLabel = async (req, res, next) => {
     return res.json({
       success: true,
       data: {
+        language,
         prescriptionNumber: prescription.prescriptionNumber,
         patientName: prescription.patient.fullName,
         patientCode: prescription.patient.patientCode,
         prescriberName: prescription.prescriberName,
         issueDate: prescription.issueDate,
         fillNumber: fill.fillNumber,
-        responsiblePharmacistName: pharmacySettings.profile.responsiblePharmacistName,
+        responsiblePharmacistName: branchProfile?.responsiblePharmacistName || pharmacySettings.profile.responsiblePharmacistName,
         lines: [...dispensedLines.values()].map(({ prescriptionLine, productName, units }) => ({
           productName,
           strength: prescriptionLine.strength,
@@ -909,6 +1135,149 @@ exports.getPrescriptionLabel = async (req, res, next) => {
     });
   } catch (error) {
     if (sendWorkflowError(res, error)) return;
+    return next(error);
+  }
+};
+
+exports.getPatientClinicalProfile = async (req, res, next) => {
+  try {
+    const context = contextFor(req);
+    const pharmacist = await isRegisteredPharmacist(prisma, context.companyId, context.userId);
+    if (pharmacist.failure) return res.status(403).json({ success: false, ...pharmacist.failure });
+    const patient = await prisma.pharmacyPatient.findFirst({
+      where: { id: String(req.params?.patientId || ''), companyId: context.companyId, registerId: context.registerId },
+      select: { id: true, allergies: true, currentMedications: true, allergyHistoryStatus: true, medicationHistoryStatus: true },
+    });
+    if (!patient) return res.status(404).json({ success: false, code: 'PHARMACY_PATIENT_NOT_FOUND', message: 'The patient is not available on this Pharmacy register.' });
+    preventSensitiveCaching(res);
+    return res.json({
+      success: true,
+      data: {
+        ...patient,
+        allergies: decryptClinicalData(patient.allergies),
+        currentMedications: decryptClinicalData(patient.currentMedications),
+      },
+    });
+  } catch (error) {
+    if (sendWorkflowError(res, error)) return;
+    return next(error);
+  }
+};
+
+exports.updatePatientClinicalProfile = async (req, res, next) => {
+  try {
+    const context = contextFor(req);
+    const pharmacist = await isRegisteredPharmacist(prisma, context.companyId, context.userId);
+    if (pharmacist.failure) return res.status(403).json({ success: false, ...pharmacist.failure });
+    const patient = await prisma.pharmacyPatient.findFirst({
+      where: { id: String(req.params?.patientId || ''), companyId: context.companyId, registerId: context.registerId },
+      select: { id: true },
+    });
+    if (!patient) return res.status(404).json({ success: false, code: 'PHARMACY_PATIENT_NOT_FOUND', message: 'The patient is not available on this Pharmacy register.' });
+    const profile = cleanClinicalProfile(req.body || {});
+    const storedProfile = {
+      ...profile,
+      allergies: encryptClinicalData(profile.allergies),
+      currentMedications: encryptClinicalData(profile.currentMedications),
+    };
+    const updated = await prisma.$transaction(async (tx) => {
+      const saved = await tx.pharmacyPatient.update({
+        where: { id: patient.id },
+        data: storedProfile,
+        select: { id: true, allergies: true, currentMedications: true, allergyHistoryStatus: true, medicationHistoryStatus: true },
+      });
+      await audit(req, context, 'PHARMACY_PATIENT_SAFETY_PROFILE_UPDATED', 'pharmacy_patient', patient.id, {
+        allergyCount: profile.allergies.filter((entry) => entry.status !== 'INACTIVE').length,
+        medicationCount: profile.currentMedications.filter((entry) => entry.status === 'ACTIVE').length,
+        allergyHistoryStatus: profile.allergyHistoryStatus,
+        medicationHistoryStatus: profile.medicationHistoryStatus,
+      }, tx);
+      return {
+        ...saved,
+        allergies: profile.allergies,
+        currentMedications: profile.currentMedications,
+      };
+    });
+    preventSensitiveCaching(res);
+    return res.json({ success: true, data: updated });
+  } catch (error) {
+    if (sendWorkflowError(res, error)) return;
+    return next(error);
+  }
+};
+
+exports.getPrescriptionSafetyCheck = async (req, res, next) => {
+  try {
+    const context = contextFor(req);
+    const pharmacist = await isRegisteredPharmacist(prisma, context.companyId, context.userId);
+    if (pharmacist.failure) return res.status(403).json({ success: false, ...pharmacist.failure });
+    const prescription = await findPrescription(context, req.params?.prescriptionId);
+    if (!prescription) return res.status(404).json({ success: false, code: 'PHARMACY_PRESCRIPTION_NOT_FOUND', message: 'Prescription not found on this Pharmacy register.' });
+    const safety = await evaluatePharmacyClinicalSafety({
+      client: prisma,
+      companyId: context.companyId,
+      registerId: context.registerId,
+      patientId: prescription.patientId,
+      lines: prescription.lines,
+    });
+    preventSensitiveCaching(res);
+    return res.json({
+      success: true,
+      data: {
+        ...safety,
+        coverageNote: 'Checks use patient history recorded here and the tenant pharmacist-maintained interaction rules. This list may not include every medicine or interaction.',
+      },
+    });
+  } catch (error) {
+    if (sendWorkflowError(res, error)) return;
+    return next(error);
+  }
+};
+
+exports.listDrugInteractionRules = async (req, res, next) => {
+  try {
+    const context = contextFor(req);
+    const pharmacist = await isRegisteredPharmacist(prisma, context.companyId, context.userId);
+    if (pharmacist.failure) return res.status(403).json({ success: false, ...pharmacist.failure });
+    const rules = await prisma.pharmacyDrugInteractionRule.findMany({
+      where: { companyId: context.companyId },
+      orderBy: [{ isActive: 'desc' }, { severity: 'desc' }, { ingredientA: 'asc' }],
+      take: 500,
+    });
+    return res.json({ success: true, data: rules });
+  } catch (error) {
+    if (sendWorkflowError(res, error)) return;
+    return next(error);
+  }
+};
+
+exports.saveDrugInteractionRule = async (req, res, next) => {
+  try {
+    const context = contextFor(req);
+    const pharmacist = await isRegisteredPharmacist(prisma, context.companyId, context.userId);
+    if (pharmacist.failure) return res.status(403).json({ success: false, ...pharmacist.failure });
+    cleanInteractionRule(req.body || {});
+    const ruleId = text(req.params?.ruleId, 24);
+    const rule = await prisma.$transaction(async (tx) => {
+      const saved = await saveInteractionRule({
+        client: tx,
+        companyId: context.companyId,
+        userId: context.userId,
+        ruleId,
+        input: req.body || {},
+      });
+      await audit(req, context, 'PHARMACY_INTERACTION_RULE_SAVED', 'pharmacy_drug_interaction_rule', saved.id, {
+        severity: saved.severity,
+        isActive: saved.isActive,
+        sourceReference: saved.sourceReference,
+      }, tx);
+      return saved;
+    });
+    return res.status(200).json({ success: true, data: rule });
+  } catch (error) {
+    if (sendWorkflowError(res, error)) return;
+    if (error?.status && error?.code) return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+    if (error?.code === 'P2002') return res.status(409).json({ success: false, code: 'PHARMACY_INTERACTION_RULE_DUPLICATE', message: 'A rule for these two ingredients already exists.' });
     return next(error);
   }
 };

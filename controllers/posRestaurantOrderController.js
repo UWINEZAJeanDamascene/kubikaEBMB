@@ -64,6 +64,18 @@ exports.getOrder = action(200, (req, companyId, actor) => (
   orderService.getOrder(companyId, req.params.orderId, actor)
 ));
 
+exports.createReservation = action(201, (req, companyId, actor) => (
+  orderService.createReservation(companyId, req.body, actor)
+));
+
+exports.cancelReservation = action(200, (req, companyId, actor) => (
+  orderService.cancelReservation(companyId, req.params.reservationId, actor)
+));
+
+exports.markTableCleaned = action(200, (req, companyId, actor) => (
+  orderService.markTableCleaned(companyId, req.params.tableId, actor)
+));
+
 exports.getReport = action(200, (req, companyId, actor) => (
   reportService.getRestaurantReport({
     companyId,
@@ -201,6 +213,37 @@ exports.updateUnsentItems = action(200, (req, companyId, actor) => (
   )
 ));
 
+exports.setCourseHold = action(200, (req, companyId, actor) => (
+  orderService.setCourseHold(
+    companyId,
+    req.params.orderId,
+    req.params.courseId,
+    req.body,
+    actor,
+    idempotencyKeyFor(req),
+  )
+));
+
+exports.transferOrderToTable = action(200, (req, companyId, actor) => (
+  orderService.transferOrderToTable(
+    companyId,
+    req.params.orderId,
+    req.body,
+    actor,
+    idempotencyKeyFor(req),
+  )
+));
+
+exports.mergeOrders = action(200, (req, companyId, actor) => (
+  orderService.mergeRestaurantOrders(
+    companyId,
+    req.params.orderId,
+    req.body,
+    actor,
+    idempotencyKeyFor(req),
+  )
+));
+
 exports.searchCustomItemProducts = action(200, (req, companyId, actor) => (
   orderService.searchCustomItemProducts(companyId, req.query?.q, actor)
 ));
@@ -228,6 +271,28 @@ exports.sendRound = action(200, (req, companyId, actor) => (
 
 exports.voidSentItem = action(200, (req, companyId, actor) => (
   orderService.voidSentItem(
+    companyId,
+    req.params.orderId,
+    req.params.itemId,
+    req.body,
+    actor,
+    idempotencyKeyFor(req),
+  )
+));
+
+exports.compSentItem = action(200, (req, companyId, actor) => (
+  orderService.compSentItem(
+    companyId,
+    req.params.orderId,
+    req.params.itemId,
+    req.body,
+    actor,
+    idempotencyKeyFor(req),
+  )
+));
+
+exports.resolveSentItemAction = action(200, (req, companyId, actor) => (
+  orderService.resolveSentItemAction(
     companyId,
     req.params.orderId,
     req.params.itemId,

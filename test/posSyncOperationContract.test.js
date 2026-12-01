@@ -62,7 +62,7 @@ describe('POS sync operation contract', () => {
   test('publishes the Stage B schema, operation states, and reserved processing errors', () => {
     expect(POS_SYNC_SCHEMA_VERSION).toBe(2);
     expect(POS_SYNC_PAYMENT_FLOWS).toEqual(['LEGACY', 'PAYMENTS_V2']);
-    expect(POS_SYNC_OPERATION_TYPES).toEqual(['SALE_COMPLETE', 'CASH_MOVEMENT']);
+    expect(POS_SYNC_OPERATION_TYPES).toEqual(['SALE_COMPLETE', 'CASH_MOVEMENT', 'RESTAURANT_COMMAND']);
     expect(POS_SYNC_OPERATION_STATES).toEqual([
       'pending', 'syncing', 'synced', 'retry_wait', 'needs_review', 'quarantined',
     ]);

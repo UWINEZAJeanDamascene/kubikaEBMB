@@ -21,6 +21,10 @@ const ENTITY_DEFINITIONS = {
       { key: 'barcodeType', label: 'Barcode Type', required: false, section: 'Basic information', example: 'EAN13', instructions: 'CODE128, EAN13, EAN8, UPC, CODE39, ITF14, QR, or NONE.' },
       { key: 'pharmacyGenericName', label: 'Medicine Generic Name', required: false, section: 'Pharmacy', example: 'Paracetamol', instructions: 'Generic medicine name. Leave blank for non-medicine products.' },
       { key: 'pharmacyBrandName', label: 'Medicine Brand Name', required: false, section: 'Pharmacy', example: 'Panadol', instructions: 'Optional brand name for the medicine.' },
+      { key: 'pharmacyManufacturerName', label: 'Medicine Manufacturer', required: false, section: 'Pharmacy', example: 'Example Laboratories Ltd', instructions: 'Medicine manufacturer name.' },
+      { key: 'pharmacyActiveIngredients', label: 'Active Ingredients', required: false, section: 'Pharmacy', example: 'Amoxicillin|500 mg;Clavulanic acid|125 mg', instructions: 'One or more ingredient|strength pairs separated by semicolons. JSON arrays of {"name":"...","strength":"..."} are also accepted.' },
+      { key: 'pharmacyAtcCode', label: 'ATC Code', required: false, section: 'Pharmacy', example: 'J01CA04', instructions: 'Optional WHO ATC classification code at level 1–5. Enter the classification name too.' },
+      { key: 'pharmacyAtcName', label: 'ATC Classification Name', required: false, section: 'Pharmacy', example: 'Ampicillin', instructions: 'Required with an ATC code; store the label used by your approved reference.' },
       { key: 'pharmacyStrength', label: 'Medicine Strength', required: false, section: 'Pharmacy', example: '500 mg', instructions: 'Medicine strength, including units.' },
       { key: 'pharmacyDosageForm', label: 'Dosage Form', required: false, section: 'Pharmacy', example: 'tablet', instructions: 'tablet, capsule, syrup, suspension, injection, cream, ointment, drops, inhaler, powder, solution, or other.' },
       { key: 'pharmacyRoute', label: 'Medicine Route', required: false, section: 'Pharmacy', example: 'oral', instructions: 'Optional route such as oral, topical, intravenous, or inhaled.' },
@@ -33,6 +37,9 @@ const ENTITY_DEFINITIONS = {
       { key: 'pharmacyFdaRegistrationNumber', label: 'Rwanda FDA Registration Number', required: false, section: 'Pharmacy Compliance', example: 'RW-FDA-000000', instructions: 'Do not infer approval from this text; confirm the registration externally.' },
       { key: 'pharmacyFdaRegistrationExpiry', label: 'Rwanda FDA Registration Expiry', required: false, section: 'Pharmacy Compliance', example: '2028-12-31', instructions: 'Optional YYYY-MM-DD date.' },
       { key: 'pharmacyDispensingLimit', label: 'Dispensing Limit', required: false, section: 'Pharmacy', example: '30', instructions: 'Optional configured maximum quantity per dispensing event.' },
+      { key: 'pharmacySalesUnits', label: 'Medicine Selling Units', required: false, section: 'Pharmacy Selling Units', example: 'box|Box|24|2208;carton|Carton|240|22080', instructions: 'Optional semicolon-separated entries in code|label|baseQuantity|priceRwf format. Prices must convert exactly to a base-unit price with at most two decimals.' },
+      { key: 'pharmacySalesUnitTiers', label: 'Medicine Quantity Price Tiers', required: false, section: 'Pharmacy Selling Units', example: 'box|3|2100;box|5|1920|clinic', instructions: 'Optional semicolon-separated entries in unitCode|minQuantity|priceRwf|customerGroupTag format. The customer group tag is optional.' },
+      { key: 'pharmacyCustomerGroupPrices', label: 'Medicine Customer Group Prices', required: false, section: 'Pharmacy Selling Units', example: 'box|clinic|2154', instructions: 'Optional semicolon-separated entries in unitCode|customerGroupTag|priceRwf format.' },
       { key: 'imageUrl', label: 'Image URL', required: false, section: 'Basic information', example: 'https://example.com/product.jpg', instructions: 'Optional publicly reachable HTTP or HTTPS image URL shown in POS.' },
       { key: 'imageUrls', label: '360 View Image URLs', required: false, section: 'Basic information', example: 'https://example.com/product-front.jpg\nhttps://example.com/product-side.jpg', instructions: 'Optional 2–36 publicly reachable HTTP or HTTPS images, one angle per line, for drag-to-rotate POS view.' },
       { key: 'unit', label: 'Unit of Measure', required: true, section: 'Basic information', example: 'pcs', instructions: 'kg, g, pcs, box, m, m2, m3, l, ml, ton, bag, roll, sheet, or set.' },
@@ -268,14 +275,45 @@ const STANDARD_PRODUCT_TAX_RATE_FIELD = {
   instructions: 'Optional standard tax rate from 0 to 100. No RRA tax-code lookup or fiscal submission is used while EBM is off.',
 };
 
-function getEntityDefinition(entityType, { ebmEnabled = true } = {}) {
+const PHARMACY_PRODUCT_FIELD_KEYS = new Set([
+  'pharmacyGenericName',
+  'pharmacyBrandName',
+  'pharmacyManufacturerName',
+  'pharmacyActiveIngredients',
+  'pharmacyAtcCode',
+  'pharmacyAtcName',
+  'pharmacyStrength',
+  'pharmacyDosageForm',
+  'pharmacyRoute',
+  'pharmacyPackSize',
+  'pharmacyPrescriptionStatus',
+  'pharmacyRestrictedStatus',
+  'pharmacyRequiresPharmacistReview',
+  'pharmacyColdChain',
+  'pharmacyStorageTemperature',
+  'pharmacyFdaRegistrationNumber',
+  'pharmacyFdaRegistrationExpiry',
+  'pharmacyDispensingLimit',
+  'pharmacySalesUnits',
+  'pharmacySalesUnitTiers',
+  'pharmacyCustomerGroupPrices',
+]);
+
+function getEntityDefinition(entityType, { ebmEnabled = true, pharmacyConfigured = false } = {}) {
   const key = String(entityType || '').trim();
   const definition = ENTITY_DEFINITIONS[key];
-  if (!definition || key !== 'products' || ebmEnabled) return definition || null;
+  if (!definition) return null;
+  if (key !== 'products') return definition;
 
-  const fields = definition.fields.filter((field) => !EBM_PRODUCT_FIELD_KEYS.includes(field.key));
-  const sellingPriceIndex = fields.findIndex((field) => field.key === 'sellingPrice');
-  fields.splice(sellingPriceIndex + 1, 0, STANDARD_PRODUCT_TAX_RATE_FIELD);
+  let fields = definition.fields;
+  if (!pharmacyConfigured) {
+    fields = fields.filter((field) => !PHARMACY_PRODUCT_FIELD_KEYS.has(field.key));
+  }
+  if (!ebmEnabled) {
+    fields = fields.filter((field) => !EBM_PRODUCT_FIELD_KEYS.includes(field.key));
+    const sellingPriceIndex = fields.findIndex((field) => field.key === 'sellingPrice');
+    fields.splice(sellingPriceIndex + 1, 0, STANDARD_PRODUCT_TAX_RATE_FIELD);
+  }
   return { ...definition, fields };
 }
 

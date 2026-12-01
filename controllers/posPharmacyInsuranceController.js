@@ -13,6 +13,8 @@ const {
   claimBalance,
   moneyCents,
 } = require('../services/posPharmacyInsuranceService');
+const { buildFormularySnapshot } = require('../services/pharmacyInsuranceFormularyService');
+const { getEffectiveBranchProfile, assertBranchInsurerAllowed } = require('../services/pharmacyBranchProfileService');
 
 const ID_PATTERN = /^[0-9a-f]{24}$/i;
 
@@ -21,6 +23,7 @@ function context(req) {
   return {
     companyId: String(auth?.company?.id || ''),
     registerId: String(auth?.register?.id || ''),
+    branchId: String(auth?.register?.branchId || ''),
     userId: String(auth?.user?.id || ''),
   };
 }
@@ -129,11 +132,12 @@ async function loadActiveMember(tx, { companyId, registerId, patientId, memberId
 
 exports.listProviders = async (req, res, next) => {
   try {
-    const { companyId } = context(req);
+    const { companyId, branchId } = context(req);
     if (!companyId) return fail(res, 401, 'POS_SESSION_INVALID', 'Sign in to this Pharmacy register again.');
+    const branchProfile = await getEffectiveBranchProfile(dbClient(), companyId, branchId);
     const providers = await dbClient().pharmacyInsuranceProvider.findMany({
-      where: { companyId, isActive: true },
-      select: { id: true, code: true, name: true, requiresPreauthorization: true },
+      where: { companyId, isActive: true, ...(branchProfile ? { id: { in: branchProfile.insurerProviderIds } } : {}) },
+      select: { id: true, code: true, name: true, requiresPreauthorization: true, enforceFormulary: true },
       orderBy: { name: 'asc' },
     });
     return res.json({ success: true, data: { providers, verificationMode: 'manual' } });
@@ -149,7 +153,7 @@ exports.listMembers = async (req, res, next) => {
     await assertPatient(dbClient(), companyId, registerId, patientId);
     const members = await dbClient().pharmacyInsuranceMember.findMany({
       where: { companyId, patientId },
-      include: { provider: { select: { id: true, code: true, name: true, requiresPreauthorization: true } } },
+      include: { provider: { select: { id: true, code: true, name: true, requiresPreauthorization: true, enforceFormulary: true } } },
       orderBy: [{ status: 'asc' }, { updatedAt: 'desc' }],
     });
     return res.json({ success: true, data: { members } });
@@ -161,9 +165,10 @@ exports.listMembers = async (req, res, next) => {
 
 exports.createMember = async (req, res, next) => {
   try {
-    const { companyId, registerId, userId } = context(req);
+    const { companyId, registerId, branchId, userId } = context(req);
     const patientId = validId(req.params.patientId, 'Patient ID');
     const providerId = validId(req.body?.providerId, 'Insurer');
+    await assertBranchInsurerAllowed(dbClient(), companyId, branchId, providerId);
     const memberNumber = text(req.body?.memberNumber, 'Member number', 100, { required: true, min: 2 });
     const policyNumber = text(req.body?.policyNumber, 'Policy number', 100);
     const groupNumber = text(req.body?.groupNumber, 'Group number', 100);
@@ -193,7 +198,7 @@ exports.createMember = async (req, res, next) => {
         effectiveTo,
         createdById: userId,
       },
-      include: { provider: { select: { id: true, code: true, name: true, requiresPreauthorization: true } } },
+      include: { provider: { select: { id: true, code: true, name: true, requiresPreauthorization: true, enforceFormulary: true } } },
     });
     await writePosAuditLog({
       companyId,
@@ -213,7 +218,7 @@ exports.createMember = async (req, res, next) => {
 
 exports.verifyMember = async (req, res, next) => {
   try {
-    const { companyId, registerId, userId } = context(req);
+    const { companyId, registerId, branchId, userId } = context(req);
     const memberId = validId(req.params.memberId, 'Membership ID');
     const status = String(req.body?.status || '').trim().toLowerCase();
     if (!['active', 'rejected', 'suspended', 'expired'].includes(status)) {
@@ -234,7 +239,7 @@ exports.verifyMember = async (req, res, next) => {
     if (updated.count !== 1) return fail(res, 404, 'PHARMACY_INSURANCE_MEMBER_NOT_FOUND', 'Membership was not found on this Pharmacy register.');
     const member = await dbClient().pharmacyInsuranceMember.findFirst({
       where: { id: memberId, companyId },
-      include: { provider: { select: { id: true, code: true, name: true, requiresPreauthorization: true } } },
+      include: { provider: { select: { id: true, code: true, name: true, requiresPreauthorization: true, enforceFormulary: true } } },
     });
     await writePosAuditLog({
       companyId,
@@ -253,7 +258,7 @@ exports.verifyMember = async (req, res, next) => {
 
 exports.recordEligibility = async (req, res, next) => {
   try {
-    const { companyId, registerId, userId } = context(req);
+    const { companyId, registerId, branchId, userId } = context(req);
     const patientId = validId(req.body?.patientId, 'Patient ID');
     const memberId = validId(req.body?.memberId, 'Membership ID');
     const invoiceId = validId(req.body?.invoiceId, 'Invoice ID');
@@ -263,13 +268,14 @@ exports.recordEligibility = async (req, res, next) => {
     }
     const invoice = await dbClient().invoice.findFirst({
       where: { id: invoiceId, companyId, posOrigin: true, registerId },
-      select: { id: true, status: true, totalAmount: true, posCheckoutPayload: true },
+      include: { lines: { select: { id: true, productId: true, productName: true, qty: true, unitPrice: true, discountPct: true, taxRate: true, lineTotal: true, lineOrder: true } } },
     });
     if (!invoice || invoice.status !== 'PENDING_PAYMENT'
       || String(invoice.posCheckoutPayload?.pharmacyPatientId || '') !== patientId) {
       return fail(res, 409, 'PHARMACY_INSURANCE_PENDING_SALE_REQUIRED', 'Check coverage against the current pending Pharmacy sale and its selected patient.');
     }
     const member = await loadActiveMember(dbClient(), { companyId, registerId, patientId, memberId });
+    await assertBranchInsurerAllowed(dbClient(), companyId, branchId, member.providerId);
     const totalCents = moneyCents(invoice.totalAmount, 'Sale total', { allowZero: false });
     const coveredCents = moneyCents(req.body?.coveredAmount, 'Insurer-covered amount');
     const copayCents = moneyCents(req.body?.copayAmount, 'Patient copay');
@@ -277,6 +283,27 @@ exports.recordEligibility = async (req, res, next) => {
       || status === 'not_eligible' && coveredCents !== 0
       || status === 'eligible' && coveredCents === 0) {
       return fail(res, 400, 'PHARMACY_INSURANCE_SPLIT_INVALID', 'Insurer coverage and patient copay must add up exactly to the sale total.');
+    }
+    let formularySnapshot = null;
+    let requiresPreauthorization = Boolean(member.provider.requiresPreauthorization);
+    if (status === 'eligible' && member.provider.enforceFormulary) {
+      const productIds = [...new Set(invoice.lines.map((line) => String(line.productId)))];
+      const formularyItems = await dbClient().pharmacyInsuranceFormularyItem.findMany({
+        where: { companyId, providerId: member.providerId, productId: { in: productIds }, isActive: true },
+      });
+      const formulary = buildFormularySnapshot(invoice.lines, formularyItems, { providerId: member.providerId });
+      if (!formulary.ok) {
+        const message = formulary.code === 'PHARMACY_INSURANCE_MEDICINE_NOT_COVERED'
+          || formulary.code === 'PHARMACY_INSURANCE_QUANTITY_LIMIT'
+          ? formulary.message.replace("the insurer's", `${member.provider.name}'s`)
+          : formulary.message;
+        return fail(res, 409, formulary.code, message);
+      }
+      if (coveredCents > formulary.totalAllowedCents) {
+        return fail(res, 409, 'PHARMACY_INSURANCE_FORMULARY_PRICE_LIMIT', `The insurer can cover up to ${centsToAmount(formulary.totalAllowedCents)} under this formulary. Adjust the insurer and patient split.`);
+      }
+      formularySnapshot = formulary.snapshot;
+      requiresPreauthorization = requiresPreauthorization || formulary.requiresAuthorization;
     }
     const responseReference = text(req.body?.responseReference, 'Insurer response reference', 160);
     const responseNote = text(req.body?.responseNote, 'Insurer response note', 1000, { required: true, min: 5 });
@@ -301,6 +328,7 @@ exports.recordEligibility = async (req, res, next) => {
         responseNote,
         checkedById: userId,
         validUntil: validDate(req.body?.validUntil, 'Eligibility expiry'),
+        formularySnapshot,
       },
       update: {
         providerId: member.providerId,
@@ -314,6 +342,7 @@ exports.recordEligibility = async (req, res, next) => {
         checkedById: userId,
         checkedAt: new Date(),
         validUntil: validDate(req.body?.validUntil, 'Eligibility expiry'),
+        formularySnapshot,
       },
     });
     await writePosAuditLog({
@@ -328,7 +357,7 @@ exports.recordEligibility = async (req, res, next) => {
       success: true,
       data: {
         eligibility,
-        requiresPreauthorization: member.provider.requiresPreauthorization,
+        requiresPreauthorization,
       },
     });
   } catch (error) {
@@ -339,7 +368,7 @@ exports.recordEligibility = async (req, res, next) => {
 
 exports.requestAuthorization = async (req, res, next) => {
   try {
-    const { companyId, registerId, userId } = context(req);
+    const { companyId, registerId, branchId, userId } = context(req);
     const eligibilityId = validId(req.body?.eligibilityId, 'Eligibility ID');
     const eligibility = await dbClient().pharmacyInsuranceEligibility.findFirst({
       where: { id: eligibilityId, companyId, invoice: { registerId, status: 'PENDING_PAYMENT' } },
@@ -348,7 +377,9 @@ exports.requestAuthorization = async (req, res, next) => {
     if (!eligibility || eligibility.status !== 'eligible') {
       return fail(res, 409, 'PHARMACY_INSURANCE_ELIGIBILITY_REQUIRED', 'Record an eligible insurer response before requesting preauthorization.');
     }
-    if (!eligibility.provider.requiresPreauthorization) {
+    await assertBranchInsurerAllowed(dbClient(), companyId, branchId, eligibility.providerId);
+    const itemRequiresAuthorization = (eligibility.formularySnapshot?.items || []).some((item) => item.requiresAuthorization === true);
+    if (!eligibility.provider.requiresPreauthorization && !itemRequiresAuthorization) {
       return fail(res, 409, 'PHARMACY_INSURANCE_PREAUTH_NOT_REQUIRED', 'This insurer does not require recorded preauthorization.');
     }
     const requestedCents = moneyCents(req.body?.requestedAmount, 'Authorization amount', { allowZero: false });
@@ -387,7 +418,7 @@ exports.requestAuthorization = async (req, res, next) => {
 
 exports.recordAuthorizationResponse = async (req, res, next) => {
   try {
-    const { companyId, registerId, userId } = context(req);
+    const { companyId, registerId, branchId, userId } = context(req);
     const authorizationId = validId(req.params.authorizationId, 'Authorization ID');
     const status = String(req.body?.status || '').trim().toLowerCase();
     if (!['approved', 'partially_approved', 'rejected'].includes(status)) {
@@ -558,7 +589,11 @@ exports.listClaims = async (req, res, next) => {
           invoiceDate: eligibility.invoice.invoiceDate,
           coveredAmount: eligibility.coveredAmount,
           copayAmount: eligibility.copayAmount,
-          provider: eligibility.provider,
+          provider: {
+            ...eligibility.provider,
+            requiresPreauthorization: eligibility.provider.requiresPreauthorization
+              || (eligibility.formularySnapshot?.items || []).some((item) => item.requiresAuthorization === true),
+          },
           member: eligibility.member,
           patient: eligibility.patient,
         })),
@@ -571,7 +606,7 @@ exports.listClaims = async (req, res, next) => {
 
 exports.createClaim = async (req, res, next) => {
   try {
-    const { companyId, registerId, userId } = context(req);
+    const { companyId, registerId, branchId, userId } = context(req);
     const invoiceId = validId(req.body?.invoiceId, 'Invoice ID');
     const eligibilityId = validId(req.body?.eligibilityId, 'Eligibility ID');
     const authorizationId = req.body?.authorizationId ? validId(req.body.authorizationId, 'Authorization ID') : null;
@@ -596,6 +631,7 @@ exports.createClaim = async (req, res, next) => {
           code: 'PHARMACY_INSURANCE_ELIGIBILITY_REQUIRED',
         });
       }
+      await assertBranchInsurerAllowed(tx, companyId, branchId, eligibility.providerId);
       if (!eligibility.provider.isActive || eligibility.member.status !== 'active') {
         throw Object.assign(new Error('The insurer and verified member must remain active to create a claim.'), {
           statusCode: 409,
@@ -635,7 +671,8 @@ exports.createClaim = async (req, res, next) => {
         });
       }
       let authorization = null;
-      if (eligibility.provider.requiresPreauthorization) {
+      const itemRequiresAuthorization = (eligibility.formularySnapshot?.items || []).some((item) => item.requiresAuthorization === true);
+      if (eligibility.provider.requiresPreauthorization || itemRequiresAuthorization) {
         if (!authorizationId) {
           throw Object.assign(new Error('This insurer requires a recorded preauthorization before claim creation.'), {
             statusCode: 409,
@@ -673,7 +710,12 @@ exports.createClaim = async (req, res, next) => {
           code: 'PHARMACY_INSURANCE_CLAIM_ALREADY_EXISTS',
         });
       }
-      const claimLines = allocateClaimLines(invoice.lines, copayCents, totalCents);
+      const claimLines = allocateClaimLines(
+        invoice.lines,
+        copayCents,
+        totalCents,
+        eligibility.formularySnapshot?.items || null,
+      );
       const lineIds = claimLines.map((line) => line.invoiceLineId);
       if (lineIds.length !== invoice.lines.length || new Set(lineIds).size !== lineIds.length) {
         throw Object.assign(new Error('The claim lines could not be matched to the Pharmacy invoice.'), {

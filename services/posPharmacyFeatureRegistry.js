@@ -70,6 +70,34 @@ const FEATURE_REGISTRY = Object.freeze([
     status: 'implemented',
     requiredByStage: 7,
   }),
+  Object.freeze({
+    code: 'pharmacy.returns-recalls-corrections',
+    name: 'Returns, recalls, and safe stock corrections',
+    category: 'returns-and-safety',
+    status: 'implemented',
+    requiredByStage: 8,
+  }),
+  Object.freeze({
+    code: 'pharmacy.reports-automation',
+    name: 'Pharmacy operational reports and daily snapshots',
+    category: 'reports-and-automation',
+    status: 'implemented',
+    requiredByStage: 9,
+  }),
+  Object.freeze({
+    code: 'pharmacy.batch-customer-trace',
+    name: 'Invoice-to-batch recall trace',
+    category: 'inventory-and-recall',
+    status: 'implemented',
+    requiredByStage: 8,
+  }),
+  Object.freeze({
+    code: 'pharmacy.cold-chain-monitoring',
+    name: 'Temperature logs, excursion alerts, and quarantine review',
+    category: 'inventory-and-safety',
+    status: 'implemented',
+    requiredByStage: 8,
+  }),
 ]);
 
 module.exports = {

@@ -1,5 +1,7 @@
 const express = require('express');
 const router = express.Router();
+const multer = require('multer');
+const { createHash } = require('crypto');
 const { posApiRateLimit, posCredentialRateLimit } = require('../middleware/posRouteRateLimits');
 const { protect } = require('../middleware/auth');
 const requireCompanyHeader = require('../middleware/requireCompanyHeader');
@@ -16,6 +18,32 @@ const { idempotentHandler } = require('../services/posIdempotencyService');
 router.use(posApiRateLimit);
 router.use(posAuditOutcome);
 const idem = (handler) => idempotentHandler(handler, { namespace: 'pos' });
+const prescriptionScanUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+});
+function parsePrescriptionScan(req, res, next) {
+  prescriptionScanUpload.single('file')(req, res, (error) => {
+    if (!error) return next();
+    const tooLarge = error.code === 'LIMIT_FILE_SIZE';
+    return res.status(tooLarge ? 413 : 400).json({
+      success: false,
+      code: tooLarge ? 'PHARMACY_PRESCRIPTION_SCAN_TOO_LARGE' : 'PHARMACY_PRESCRIPTION_SCAN_UPLOAD_INVALID',
+      message: tooLarge
+        ? 'Prescription scans must be 10 MB or smaller.'
+        : 'Choose one PDF, JPEG, or PNG prescription scan.',
+    });
+  });
+}
+function fingerprintPrescriptionScan(req, _res, next) {
+  const buffer = req.file?.buffer || Buffer.alloc(0);
+  req.body = {
+    ...(req.body && typeof req.body === 'object' ? req.body : {}),
+    prescriptionScanSha256: createHash('sha256').update(buffer).digest('hex'),
+    prescriptionScanName: req.file?.originalname || '',
+  };
+  return next();
+}
 
 const cachePosReads = cacheMiddleware({
   type: 'pos',
@@ -67,6 +95,7 @@ const posIdempotencyController = require('../controllers/posIdempotencyControlle
 const posSecurityController = require('../controllers/posSecurityController');
 const posPaymentsV2Controller = require('../controllers/posPaymentsV2Controller');
 const posRestaurantOrderController = require('../controllers/posRestaurantOrderController');
+const posOfflineSyncController = require('../controllers/posOfflineSyncController');
 const posRestaurantBillController = require('../controllers/posRestaurantBillController');
 const posRestaurantTipController = require('../controllers/posRestaurantTipController');
 const posGiftCardController = require('../controllers/posGiftCardController');
@@ -75,6 +104,7 @@ const posChequeController = require('../controllers/posChequeController');
 const posRestaurantSetupController = require('../controllers/posRestaurantSetupController');
 const posRestaurantBillingSettingsController = require('../controllers/posRestaurantBillingSettingsController');
 const posPharmacyController = require('../controllers/posPharmacyController');
+const posPharmacyColdChainController = require('../controllers/posPharmacyColdChainController');
 const posPharmacyInsuranceController = require('../controllers/posPharmacyInsuranceController');
 const posPharmacyPrescriptionController = require('../controllers/posPharmacyPrescriptionController');
 const posPharmacyCheckoutController = require('../controllers/posPharmacyCheckoutController');
@@ -91,10 +121,26 @@ router.use('/payment-settings', posPaymentSettingsRoutes);
 const canManagePosSettings = requirePermissionOrRoles('pos.admin', 'settings', ['admin', 'manager', 'store_manager', 'owner']);
 router.get('/admin/pharmacy-settings', protect, requireCompanyHeader, canManagePosSettings, posPharmacyController.getSettings);
 router.put('/admin/pharmacy-settings', protect, requireCompanyHeader, canManagePosSettings, idem(posPharmacyController.updateSettings));
+router.get('/admin/pharmacy-settings/branches', protect, requireCompanyHeader, canManagePosSettings, posPharmacyController.getBranchProfiles);
+router.put('/admin/pharmacy-settings/branches/:branchId', protect, requireCompanyHeader, canManagePosSettings, idem(posPharmacyController.updateBranchProfile));
+router.get('/admin/pharmacy/cold-chain/units', protect, requireCompanyHeader, canManagePosSettings, posPharmacyColdChainController.listUnits);
+router.post('/admin/pharmacy/cold-chain/units', protect, requireCompanyHeader, canManagePosSettings, idem(posPharmacyColdChainController.createUnit));
+router.put('/admin/pharmacy/cold-chain/units/:unitId', protect, requireCompanyHeader, canManagePosSettings, idem(posPharmacyColdChainController.updateUnit));
+router.post('/admin/pharmacy/cold-chain/units/:unitId/temperature-logs', protect, requireCompanyHeader, canManagePosSettings, idem(posPharmacyColdChainController.recordTemperature));
+router.post('/admin/pharmacy/cold-chain/units/:unitId/resolve-excursion', protect, requireCompanyHeader, canManagePosSettings, idem(posPharmacyColdChainController.resolveExcursion));
+router.get('/admin/pharmacy-pharmacists', protect, requireCompanyHeader, canManagePosSettings, posPharmacyController.getRegisteredPharmacists);
+router.put('/admin/pharmacy-pharmacists/:userId', protect, requireCompanyHeader, canManagePosSettings, idem(posPharmacyController.updateRegisteredPharmacist));
 router.get('/admin/pharmacy-insurance/providers', protect, requireCompanyHeader, canManagePosSettings, posPharmacyController.getInsuranceProviders);
 router.post('/admin/pharmacy-insurance/providers', protect, requireCompanyHeader, canManagePosSettings, idem(posPharmacyController.createInsuranceProvider));
 router.put('/admin/pharmacy-insurance/providers/:providerId', protect, requireCompanyHeader, canManagePosSettings, idem(posPharmacyController.updateInsuranceProvider));
+router.get('/admin/pharmacy-insurance/providers/:providerId/formulary', protect, requireCompanyHeader, canManagePosSettings, posPharmacyController.getInsuranceFormulary);
+router.put('/admin/pharmacy-insurance/providers/:providerId/formulary/:productId', protect, requireCompanyHeader, canManagePosSettings, idem(posPharmacyController.upsertInsuranceFormularyItem));
 router.get('/pharmacy/dashboard', requirePosSession(), requirePharmacyRegister, requirePermission('pos.till.sell'), posPharmacyController.getDashboard);
+router.get('/pharmacy/reports', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.till.sell'), posPharmacyController.getReports);
+router.get('/pharmacy/reports/export', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.till.sell'), posPharmacyController.getReports);
+router.get('/pharmacy/profile', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.till.sell'), posPharmacyController.getActiveBranchProfile);
+router.get('/pharmacy/controlled-ledger', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.dispensing.review'), posPharmacyController.getControlledLedger);
+router.post('/pharmacy/controlled-ledger/movements', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.dispensing.review'), idem(posPharmacyController.recordControlledLedgerMovement));
 router.get('/pharmacy/insurance/providers', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.insurance.view'), posPharmacyInsuranceController.listProviders);
 router.get('/pharmacy/patients/:patientId/insurance-members', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.insurance.view'), posPharmacyInsuranceController.listMembers);
 router.post('/pharmacy/patients/:patientId/insurance-members', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.insurance.coverage'), idem(posPharmacyInsuranceController.createMember));
@@ -111,6 +157,11 @@ router.post('/pharmacy/insurance/claims/:claimId/settlements', requirePosSession
 router.post('/pharmacy/insurance/claims/:claimId/adjustments', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.insurance.settlement'), idem(posPharmacyInsuranceController.recordAdjustment));
 router.get('/pharmacy/patients', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.patient.view'), posPharmacyPrescriptionController.listPatients);
 router.post('/pharmacy/patients', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.prescription.capture'), idem(posPharmacyPrescriptionController.createPatient));
+router.get('/pharmacy/patients/:patientId/clinical-profile', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.dispensing.review'), posPharmacyPrescriptionController.getPatientClinicalProfile);
+router.put('/pharmacy/patients/:patientId/clinical-profile', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.dispensing.review'), idem(posPharmacyPrescriptionController.updatePatientClinicalProfile));
+router.get('/pharmacy/interaction-rules', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.dispensing.review'), posPharmacyPrescriptionController.listDrugInteractionRules);
+router.post('/pharmacy/interaction-rules', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.dispensing.review'), idem(posPharmacyPrescriptionController.saveDrugInteractionRule));
+router.put('/pharmacy/interaction-rules/:ruleId', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.dispensing.review'), idem(posPharmacyPrescriptionController.saveDrugInteractionRule));
 router.get('/pharmacy/products', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.till.sell'), posPharmacyPrescriptionController.searchPrescriptionProducts);
 router.get('/pharmacy/checkout/products', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.till.sell'), posPharmacyCheckoutController.searchProducts);
 router.get('/pharmacy/checkout/warehouses', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.till.sell'), posPharmacyCheckoutController.listWarehouses);
@@ -122,10 +173,13 @@ router.post('/pharmacy/checkout', requirePosSession(), requirePharmacyRegister, 
 router.get('/pharmacy/prescriptions', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.prescription.view'), posPharmacyPrescriptionController.listPrescriptions);
 router.post('/pharmacy/prescriptions', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.prescription.capture'), idem(posPharmacyPrescriptionController.createPrescription));
 router.post('/pharmacy/prescriptions/:prescriptionId/review', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.dispensing.review'), idem(posPharmacyPrescriptionController.reviewPrescription));
+router.get('/pharmacy/prescriptions/:prescriptionId/safety-check', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.dispensing.review'), posPharmacyPrescriptionController.getPrescriptionSafetyCheck);
 router.post('/pharmacy/prescriptions/:prescriptionId/hold', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.dispensing.review'), idem(posPharmacyPrescriptionController.holdPrescription));
 router.post('/pharmacy/prescriptions/:prescriptionId/cancel', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.dispensing.review'), idem(posPharmacyPrescriptionController.cancelPrescription));
 router.post('/pharmacy/prescriptions/:prescriptionId/refills', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.prescription.capture'), idem(posPharmacyPrescriptionController.requestRefill));
 router.post('/pharmacy/prescriptions/:prescriptionId/dispenses', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.dispensing.review'), idem(posPharmacyPrescriptionController.recordDispense));
+router.post('/pharmacy/prescriptions/:prescriptionId/scan', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.prescription.capture'), parsePrescriptionScan, fingerprintPrescriptionScan, idem(posPharmacyPrescriptionController.uploadPrescriptionScan));
+router.get('/pharmacy/prescriptions/:prescriptionId/scan', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.prescription.view'), posPharmacyPrescriptionController.getPrescriptionScan);
 router.get('/pharmacy/prescriptions/:prescriptionId/label', requirePosSession(), requirePharmacyRegister, requirePermission('pharmacy.prescription.view'), posPharmacyPrescriptionController.getPrescriptionLabel);
 router.get('/scanner-settings', requirePosSession(), requirePermission('pos.till.sell'), posScannerSettingsController.getCurrent);
 router.get('/admin/scanner-settings', protect, canManagePosSettings, posScannerSettingsController.getAdmin);
@@ -140,9 +194,12 @@ router.put('/register-settings', protect, canManagePosSettings, idem(posTillSett
 router.get('/restaurant/setup', protect, canManagePosSettings, posRestaurantSetupController.getSetup);
 router.post('/restaurant/setup/categories', protect, canManagePosSettings, idem(posRestaurantSetupController.createMenuCategory));
 router.patch('/restaurant/setup/categories/:categoryId', protect, canManagePosSettings, idem(posRestaurantSetupController.updateMenuCategory));
+router.put('/restaurant/setup/category-classification', protect, canManagePosSettings, idem(posRestaurantSetupController.bulkAssignCategoryClassification));
 router.put('/restaurant/setup/inventory-settings', protect, canManagePosSettings, idem(posRestaurantSetupController.updateInventorySettings));
 router.post('/restaurant/setup/menu-items', protect, canManagePosSettings, idem(posRestaurantSetupController.createMenuItem));
 router.patch('/restaurant/setup/menu-items/:menuItemId', protect, canManagePosSettings, idem(posRestaurantSetupController.updateMenuItem));
+router.post('/restaurant/setup/courses', protect, canManagePosSettings, idem(posRestaurantSetupController.createCourse));
+router.patch('/restaurant/setup/courses/:courseId', protect, canManagePosSettings, idem(posRestaurantSetupController.updateCourse));
 router.post('/restaurant/setup/modifier-groups', protect, canManagePosSettings, idem(posRestaurantSetupController.createModifierGroup));
 router.patch('/restaurant/setup/modifier-groups/:groupId', protect, canManagePosSettings, idem(posRestaurantSetupController.updateModifierGroup));
 router.post('/restaurant/setup/areas', protect, canManagePosSettings, idem(posRestaurantSetupController.createFloorArea));
@@ -150,6 +207,10 @@ router.patch('/restaurant/setup/areas/:areaId', protect, canManagePosSettings, i
 router.post('/restaurant/setup/areas/:areaId/tables', protect, canManagePosSettings, idem(posRestaurantSetupController.createTable));
 router.patch('/restaurant/setup/tables/:tableId', protect, canManagePosSettings, idem(posRestaurantSetupController.updateTable));
 router.get('/restaurant/orders/overview', requirePosSession(), requireRestaurantRegister, requirePermission('pos.till.sell'), posRestaurantOrderController.getOverview);
+router.post('/restaurant/offline-queue/cancel', requirePosSession(), requireRestaurantRegister, requirePermission('pos.admin.settings'), idem(posOfflineSyncController.cancelRestaurantQueue));
+router.post('/restaurant/reservations', requirePosSession(), requireRestaurantRegister, requireProductionRestaurantRegister, requirePermission('pos.till.sell'), idem(posRestaurantOrderController.createReservation));
+router.patch('/restaurant/reservations/:reservationId/cancel', requirePosSession(), requireRestaurantRegister, requireProductionRestaurantRegister, requirePermission('pos.till.sell'), idem(posRestaurantOrderController.cancelReservation));
+router.patch('/restaurant/tables/:tableId/cleaned', requirePosSession(), requireRestaurantRegister, requireProductionRestaurantRegister, requirePermission('pos.till.sell'), idem(posRestaurantOrderController.markTableCleaned));
 router.get('/restaurant/custom-item-products', requirePosSession(), requireRestaurantRegister, requirePermission('pos.payment.reconcile'), posRestaurantOrderController.searchCustomItemProducts);
 router.get('/restaurant/report-registers', protect, canReadRestaurantReports, posRestaurantOrderController.listReportRegisters);
 router.get('/restaurant/reports', protect, canReadRestaurantReports, posRestaurantOrderController.getReport);
@@ -167,9 +228,14 @@ router.post('/restaurant/tips/:tipId/reversal', requirePosSession(), requireRest
 router.post('/restaurant/bills/:billId/payments/:paymentId/release', requirePosSession(), requireRestaurantRegister, requirePermission('pos.payment.reconcile'), idem(posRestaurantBillController.releaseFailedPaymentLock));
 router.post('/restaurant/orders', requirePosSession(), requireRestaurantRegister, requirePermission('pos.till.sell'), idem(posRestaurantOrderController.openOrder));
 router.patch('/restaurant/orders/:orderId/items', requirePosSession(), requireRestaurantRegister, requirePermission('pos.till.sell'), idem(posRestaurantOrderController.updateUnsentItems));
+router.patch('/restaurant/orders/:orderId/courses/:courseId/hold', requirePosSession(), requireRestaurantRegister, requirePermission('pos.till.sell'), idem(posRestaurantOrderController.setCourseHold));
+router.post('/restaurant/orders/:orderId/transfer-table', requirePosSession(), requireRestaurantRegister, requireProductionRestaurantRegister, requirePermission('pos.till.sell'), idem(posRestaurantOrderController.transferOrderToTable));
+router.post('/restaurant/orders/:orderId/merge', requirePosSession(), requireRestaurantRegister, requireProductionRestaurantRegister, requirePermission('pos.till.sell'), idem(posRestaurantOrderController.mergeOrders));
 router.patch('/restaurant/orders/:orderId/items/:itemId/custom-pricing', requirePosSession(), requireRestaurantRegister, requirePermission('pos.payment.reconcile'), idem(posRestaurantOrderController.approveCustomItemPricing));
 router.post('/restaurant/orders/:orderId/send', requirePosSession(), requireRestaurantRegister, requirePermission('pos.till.sell'), idem(posRestaurantOrderController.sendRound));
-router.post('/restaurant/orders/:orderId/items/:itemId/void', requirePosSession(), requireRestaurantRegister, requirePermission('pos.till.void'), idem(posRestaurantOrderController.voidSentItem));
+router.post('/restaurant/orders/:orderId/items/:itemId/void', requirePosSession(), requireRestaurantRegister, requirePermission('pos.till.sell'), idem(posRestaurantOrderController.voidSentItem));
+router.post('/restaurant/orders/:orderId/items/:itemId/comp', requirePosSession(), requireRestaurantRegister, requirePermission('pos.till.sell'), idem(posRestaurantOrderController.compSentItem));
+router.post('/restaurant/orders/:orderId/items/:itemId/action-approval', requirePosSession(), requireRestaurantRegister, requirePermission('pos.till.void'), idem(posRestaurantOrderController.resolveSentItemAction));
 router.get('/restaurant/stations/:station/tickets', requirePosSession(), requireRestaurantRegister, requireProductionRestaurantRegister, requirePermission('pos.till.sell'), posRestaurantOrderController.listStationTickets);
 router.patch('/restaurant/tickets/:ticketId/status', requirePosSession(), requireRestaurantRegister, requireProductionRestaurantRegister, requirePermission('pos.till.sell'), idem(posRestaurantOrderController.updateTicketStatus));
 router.post('/restaurant/tickets/:ticketId/retry', requirePosSession(), requireRestaurantRegister, requireProductionRestaurantRegister, requirePermission('pos.till.sell'), idem(posRestaurantOrderController.retryTicket));

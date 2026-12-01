@@ -87,6 +87,7 @@ const posSessionRead = (permission, handler) => [
 // Device claims and register administration are ERP manager operations.
 router.get('/registers/device/:deviceId', protect, canResolveAssignedRegister, posRegisterController.getDeviceRegister);
 router.get('/pharmacy-mode', protect, canReadPharmacyMode, posRegisterController.getPharmacyMode);
+router.get('/restaurant-mode', protect, posRegisterController.getRestaurantMode);
 router.post('/registers/claim', protect, canManageRegisters, idem(posRegisterController.claimRegister));
 router.get('/registers', protect, canManageRegisters, posRegisterController.listRegisters);
 router.post('/registers/device-recovery/challenge', protect, canManageRegisters, idem(posRegisterController.createDeviceRecoveryChallenge));

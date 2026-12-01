@@ -438,6 +438,22 @@ exports.createCreditNote = async (req, res, next) => {
         .status(404)
         .json({ success: false, message: "Invoice not found" });
 
+    let isPharmacyInvoice = false;
+    if (invoice.registerId) {
+      const register = await require('../lib/prisma').dbClient().posRegister.findFirst({
+        where: { id: String(invoice.registerId), companyId: String(companyId) },
+        select: { systemTillType: true },
+      });
+      isPharmacyInvoice = register?.systemTillType === 'pharmacy';
+      if (isPharmacyInvoice && String(req.body.reason || '').trim().length < 3) {
+        return res.status(422).json({
+          success: false,
+          code: 'PHARMACY_RETURN_REASON_REQUIRED',
+          message: 'Enter a clear reason for this Pharmacy return before creating the credit note.',
+        });
+      }
+    }
+
     if (req.body.posOrigin === true) {
       const { getPaymentSettings } = require('../services/posPaymentService');
       const returnWindowDays = (await getPaymentSettings(String(companyId))).posReturnWindowDays;
@@ -1527,6 +1543,23 @@ exports.confirmCreditNote = async (req, res, next) => {
       });
     }
 
+    let isPharmacyInvoice = false;
+    if (invoice.registerId) {
+      const register = await require('../lib/prisma').dbClient().posRegister.findFirst({
+        where: { id: String(invoice.registerId), companyId: String(companyId) },
+        select: { systemTillType: true },
+      });
+      isPharmacyInvoice = register?.systemTillType === 'pharmacy';
+      if (isPharmacyInvoice && creditNote.type === 'goods_return'
+        && String(creditNote.reason || '').trim().length < 3) {
+        return res.status(422).json({
+          success: false,
+          code: 'PHARMACY_RETURN_REASON_REQUIRED',
+          message: 'A Pharmacy return must have a reason before it can be posted.',
+        });
+      }
+    }
+
     const serialReturnPlans = new Map();
     const serialsReturnedByProduct = new Set();
     const originalSaleCostMovements = new Map();
@@ -1681,6 +1714,40 @@ exports.confirmCreditNote = async (req, res, next) => {
       }
       if (requiresReturnedBatch(product, returnDisposition) && !line.batchId) {
         return res.status(422).json({ success: false, code: 'ERR_BATCH_REQUIRED', message: `Select the returned batch for ${product.name}.` });
+      }
+      if (isPharmacyInvoice && creditNote.type === 'goods_return' && product?.isStockable !== false
+        && returnDisposition === 'restock') {
+        if (!line.batchId) {
+          return res.status(422).json({
+            success: false,
+            code: 'PHARMACY_RETURN_BATCH_REQUIRED',
+            message: `Select the returned medicine batch for ${product.name}; untracked stock cannot be verified safe to restock.`,
+          });
+        }
+        const batch = await require('../lib/prisma').dbClient().stockBatch.findFirst({
+          where: {
+            id: toIdString(line.batchId),
+            companyId: String(companyId),
+            productId: toIdString(product),
+            warehouseId: toIdString(line.returnToWarehouse),
+          },
+          select: { recallStatus: true, isQuarantined: true, expiryDate: true },
+        });
+        const batchIssue = require('../services/pharmacyReturnSafetyService').pharmacyReturnBatchIssue(batch);
+        if (batchIssue) {
+          const issueMessages = {
+            PHARMACY_RETURN_BATCH_NOT_FOUND: 'The returned medicine batch was not found in the selected Pharmacy warehouse.',
+            PHARMACY_RETURN_BATCH_RECALLED: 'This batch is recalled. Record the return as a write-off; do not restock it.',
+            PHARMACY_RETURN_BATCH_QUARANTINED: 'This batch is quarantined. Record the return as a write-off; do not restock it.',
+            PHARMACY_RETURN_BATCH_EXPIRED: 'This batch is expired. Record the return as a write-off; do not restock it.',
+            PHARMACY_RETURN_BATCH_EXPIRY_UNKNOWN: 'This batch has no valid expiry date. Record the return as a write-off; do not restock it.',
+          };
+          return res.status(409).json({
+            success: false,
+            code: batchIssue,
+            message: issueMessages[batchIssue],
+          });
+        }
       }
     }
 
@@ -1873,7 +1940,15 @@ exports.confirmCreditNote = async (req, res, next) => {
             // Update batch if batch-tracked
             if (line.batchId) {
               const batchUpdate = await StockBatch.updateMany(
-                { _id: line.batchId, company: companyId, product: product._id },
+                {
+                  _id: line.batchId,
+                  company: companyId,
+                  product: product._id,
+                  warehouse: warehouse._id,
+                  recallStatus: 'active',
+                  isQuarantined: false,
+                  expiryDate: { $gt: new Date() },
+                },
                 { $inc: { qtyOnHand: Number(line.quantity) } },
               );
               if (batchUpdate.matchedCount !== 1) throw new Error(`The batch selected for ${product.name} could not be found.`);

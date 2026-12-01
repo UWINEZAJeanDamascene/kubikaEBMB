@@ -26,6 +26,7 @@ const { runInTransaction } = require("../services/transactionService");
 const FiscalService = require("../services/fiscalService");
 const { parseBoundedPage } = require("../utils/querySafety");
 const { nextReferenceNo } = require("../utils/referenceNumbers");
+const { calendarDay, isExpiredOn, isValidExpiryDate } = require('../services/pharmacyBatchSafetyService');
 const {
   getPurchaseUnitSnapshot,
   normalizePurchaseUnitSnapshot,
@@ -166,6 +167,23 @@ async function receivePaidPurchaseStock(purchase, req, supplier) {
       };
       const manufactureDate = parseOptionalDate(item.manufactureDate);
       const expiryDate = parseOptionalDate(item.expiryDate);
+      if (product.customFields?.pharmacy) {
+        if (trackingType !== 'batch' || !batchNo) {
+          throw Object.assign(new Error(`Pharmacy medicine ${product.name} must be received with a batch number.`), {
+            status: 422, code: 'PHARMACY_BATCH_TRACKING_REQUIRED',
+          });
+        }
+        if (!isValidExpiryDate(item.expiryDate)) {
+          throw Object.assign(new Error(`A valid expiry date is required for Pharmacy batch ${batchNo}.`), {
+            status: 422, code: 'PHARMACY_BATCH_EXPIRY_REQUIRED',
+          });
+        }
+        if (isExpiredOn(item.expiryDate)) {
+          throw Object.assign(new Error(`Expired Pharmacy batch ${batchNo} cannot be received as saleable stock.`), {
+            status: 422, code: 'PHARMACY_BATCH_ALREADY_EXPIRED',
+          });
+        }
+      }
       const lotNo = item.lotNo ? String(item.lotNo).trim().toUpperCase() : null;
       if (manufactureDate && expiryDate && expiryDate <= manufactureDate) {
         throw Object.assign(new Error(`Expiry date must be after manufacture date for batch ${batchNo || product.name}.`), {
@@ -249,6 +267,13 @@ async function receivePaidPurchaseStock(purchase, req, supplier) {
             lotNumber: lotNo,
           });
         } else {
+          if (product.customFields?.pharmacy
+            && (!isValidExpiryDate(stockBatch.expiryDate)
+              || calendarDay(stockBatch.expiryDate) !== calendarDay(item.expiryDate))) {
+            throw Object.assign(new Error(`Pharmacy batch ${batchNo} already has a different or unknown expiry date.`), {
+              status: 409, code: 'PHARMACY_BATCH_EXPIRY_MISMATCH',
+            });
+          }
           const oldQty = Number(stockBatch.qtyOnHand) || 0;
           const nextQty = oldQty + baseQuantity;
           stockBatch.unitCost = nextQty > 0
@@ -996,6 +1021,28 @@ exports.receivePurchase = async (req, res, next) => {
         };
         const manufactureDate = parseOptionalDate(tracking.manufactureDate);
         const expiryDate = parseOptionalDate(tracking.expiryDate);
+        if (product.customFields?.pharmacy) {
+          if (trackingType !== 'batch' || !batchNo) {
+            throw Object.assign(new Error(`Pharmacy medicine ${product.name} must be received with a batch number.`), {
+              status: 422, code: 'PHARMACY_BATCH_TRACKING_REQUIRED',
+            });
+          }
+          if (!isValidExpiryDate(tracking.expiryDate)) {
+            throw Object.assign(new Error(`A valid expiry date is required for Pharmacy batch ${batchNo}.`), {
+              status: 422, code: 'PHARMACY_BATCH_EXPIRY_REQUIRED',
+            });
+          }
+          if (isExpiredOn(tracking.expiryDate)) {
+            throw Object.assign(new Error(`Expired Pharmacy batch ${batchNo} cannot be received as saleable stock.`), {
+              status: 422, code: 'PHARMACY_BATCH_ALREADY_EXPIRED',
+            });
+          }
+        }
+        if (manufactureDate && expiryDate && expiryDate <= manufactureDate) {
+          throw Object.assign(new Error(`Expiry date must be after manufacture date for batch ${batchNo || product.name}.`), {
+            status: 422, code: 'BATCH_EXPIRY_INVALID',
+          });
+        }
 
         // Create inventory layer for received goods
         await inventoryService.createLayer(
@@ -1073,6 +1120,13 @@ exports.receivePurchase = async (req, res, next) => {
               notes: `Direct purchase ${purchase.purchaseNumber}`,
             });
           } else {
+            if (product.customFields?.pharmacy
+              && (!isValidExpiryDate(stockBatch.expiryDate)
+                || calendarDay(stockBatch.expiryDate) !== calendarDay(tracking.expiryDate))) {
+              throw Object.assign(new Error(`Pharmacy batch ${batchNo} already has a different or unknown expiry date.`), {
+                status: 409, code: 'PHARMACY_BATCH_EXPIRY_MISMATCH',
+              });
+            }
             const oldQty = Number(stockBatch.qtyOnHand) || 0;
             const nextQty = oldQty + baseQty;
             stockBatch.unitCost = nextQty > 0 ? ((oldQty * (Number(stockBatch.unitCost) || 0) + baseQty * baseUnitCost) / nextQty) : baseUnitCost;
