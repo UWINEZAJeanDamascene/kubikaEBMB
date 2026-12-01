@@ -211,12 +211,18 @@ describe('Pharmacy checkout lookup endpoints', () => {
       body: {},
     }, res, (error) => { throw error; });
 
-    expect(StockBatch.find).toHaveBeenCalledWith(expect.objectContaining({
+    const batchFilter = StockBatch.find.mock.calls[0][0];
+    expect(batchFilter).toEqual(expect.objectContaining({
       company: 'company-1',
       product: '507f1f77bcf86cd799439011',
       warehouse: '507f1f77bcf86cd799439012',
+      qtyOnHand: { $gt: 0 },
+      isQuarantined: { $ne: true },
+      expiryDate: { $gte: expect.any(Date) },
     }));
-    expect(StockBatch.find.mock.calls[0][0].recallStatus).toBeUndefined();
+    expect(batchFilter.expiryDate.$gte.toISOString()).toMatch(/T00:00:00\.000Z$/);
+    expect(batchFilter.expiryDate).not.toHaveProperty('$ne');
+    expect(batchFilter.recallStatus).toBeUndefined();
     expect(res.body.data).toEqual([
       expect.objectContaining({ id: 'batch-1', batchNo: 'LOT-A', availableQuantity: 6 }),
       expect.objectContaining({ id: 'batch-4', batchNo: 'LOT-D', availableQuantity: 3 }),

@@ -9,11 +9,15 @@ const { parseBoundedPage, QuerySafetyError } = require('../utils/querySafety');
 const { getReadContext } = require('../lib/readContext');
 
 const STOCK_BATCH_LIST_SELECT = [
-  '_id', 'company', 'batchNo', 'product', 'warehouse', 'qtyReceived', 'qtyOnHand',
+  '_id', 'company', 'batchNo', 'product', 'warehouse', 'qtyReceived', 'qtyOnHand', 'reservedQuantity',
   'unitCost', 'manufactureDate', 'expiryDate', 'lotNumber', 'recallStatus', 'isQuarantined', 'quarantineReason', 'notes',
   'pharmacyPriceCeiling',
   'createdAt', 'updatedAt'
 ].join(' ');
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 // @access  Private
 exports.getStockBatches = async (req, res, next) => {
@@ -30,9 +34,20 @@ exports.getStockBatches = async (req, res, next) => {
       query.recallStatus = String(recallStatus).toLowerCase();
     }
 
-    // Search by batch number
-    if (search) {
-      query.batchNo = { $regex: search, $options: 'i' };
+    // Search across batch identifiers and the related medicine, while keeping
+    // the company boundary on both lookups.
+    const searchText = String(search || '').trim().slice(0, 120);
+    if (searchText) {
+      const searchRegex = new RegExp(escapeRegex(searchText), 'i');
+      const matchingProducts = await Product.find({
+        company: companyId,
+        $or: [{ name: searchRegex }, { sku: searchRegex }],
+      }).select('_id').limit(100).lean();
+      query.$or = [
+        { batchNo: searchRegex },
+        { lotNumber: searchRegex },
+        { product: { $in: matchingProducts.map((item) => item._id) } },
+      ];
     }
 
     const skip = (parseInt(page) - 1) * parseInt(limit);

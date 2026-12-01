@@ -232,13 +232,20 @@ exports.listBatches = async (req, res, next) => {
     });
   }
   try {
+    // The Prisma compatibility layer cannot translate `{ $ne: null }` and
+    // deliberately turns it into an impossible filter. Use a lower bound
+    // instead: this excludes null/undated rows and dates before today, while
+    // retaining medicines whose expiry is today (the safety service treats
+    // them as saleable through the end of the UTC calendar day).
+    const todayUtc = new Date();
+    todayUtc.setUTCHours(0, 0, 0, 0);
     const batches = await StockBatch.find({
       company: req.user.company._id,
       product: productId,
       warehouse: warehouseId,
       qtyOnHand: { $gt: 0 },
       isQuarantined: { $ne: true },
-      expiryDate: { $ne: null },
+      expiryDate: { $gte: todayUtc },
     }).sort({ expiryDate: 1, createdAt: 1 });
     const data = batches
       .filter((batch) => String(batch.recallStatus || 'active').trim().toLowerCase() === 'active'
