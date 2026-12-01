@@ -225,20 +225,40 @@ const getTransporter = () => {
   return transporter;
 };
 
+const describeProviderError = (error) => {
+  const code = error?.response?.data?.error || error?.code || error?.message;
+  if (code === 'unauthorized_client' || /unauthorized_client/i.test(error?.message || '')) {
+    return 'Google rejected the OAuth client for the refresh-token grant (unauthorized_client). Confirm GMAIL_API_CLIENT_ID and GMAIL_API_CLIENT_SECRET are a matching Web application client pair, and that the refresh token was issued by that same client in OAuth Playground with Use your own OAuth credentials enabled.';
+  }
+  if (code === 'invalid_grant' || /invalid_grant/i.test(error?.message || '')) {
+    const subtype = error?.response?.data?.error_subtype;
+    const grant = subtype ? `invalid_grant/${subtype}` : 'invalid_grant';
+    return `Gmail OAuth refresh failed (${grant}). Reauthorize the mailbox and replace GMAIL_API_REFRESH_TOKEN using the same OAuth client and GMAIL_USER mailbox.`;
+  }
+  return error?.message || String(error);
+};
+
 /**
  * Verify the configured email provider. Safe to call at server startup.
  * Returns true/false — never throws.
  */
 const testConnection = async () => {
+  const { provider, valid, missing } = validateConfig();
+  if (!valid) {
+    console.error(`[Email] Email server unavailable [${provider}]: missing env vars: ${missing.join(', ')}`);
+    return false;
+  }
+
   try {
-    const { provider } = validateConfig();
     const t = getTransporter();
-    await t.verify();
+    const verified = await t.verify();
+    if (verified === false) {
+      throw new Error('Email provider did not verify the connection.');
+    }
     console.log(`✅ Email server connected (provider: ${provider})`);
     return true;
   } catch (error) {
-    const { provider } = validateConfig();
-    console.error(`❌ Email server error [${provider}]:`, error.message);
+    console.error(`❌ Email server error [${provider}]:`, describeProviderError(error));
     return false;
   }
 };

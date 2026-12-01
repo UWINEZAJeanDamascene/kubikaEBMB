@@ -63,6 +63,7 @@ describe('Gmail API email provider', () => {
       if (originalEnv[key] === undefined) delete process.env[key];
       else process.env[key] = originalEnv[key];
     });
+    jest.restoreAllMocks();
     jest.resetModules();
   });
 
@@ -76,6 +77,32 @@ describe('Gmail API email provider', () => {
       auth: expect.any(Object),
     }));
     expect(mockGetAccessToken).toHaveBeenCalledTimes(1);
+  });
+
+  test('explains how to recover when Gmail rejects the refresh grant', async () => {
+    mockGetAccessToken.mockRejectedValueOnce(new Error('invalid_grant'));
+    const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(email.testConnection()).resolves.toBe(false);
+
+    expect(errorLog).toHaveBeenCalledWith(
+      '❌ Email server error [gmail-api]:',
+      expect.stringContaining('replace GMAIL_API_REFRESH_TOKEN using the same OAuth client and GMAIL_USER mailbox'),
+    );
+  });
+
+  test('explains how to recover when the OAuth client is unauthorized', async () => {
+    mockGetAccessToken.mockRejectedValueOnce(Object.assign(new Error('unauthorized_client'), {
+      response: { data: { error: 'unauthorized_client' } },
+    }));
+    const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(email.testConnection()).resolves.toBe(false);
+
+    expect(errorLog).toHaveBeenCalledWith(
+      '❌ Email server error [gmail-api]:',
+      expect.stringContaining('matching Web application client pair'),
+    );
   });
 
   test('encodes MIME messages and attachments for Gmail API delivery', async () => {
@@ -130,5 +157,13 @@ describe('Gmail API email provider', () => {
       missing: ['GMAIL_API_REFRESH_TOKEN'],
     });
     await expect(unconfiguredEmail.getTransporter().verify()).resolves.toBe(false);
+
+    const successLog = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(unconfiguredEmail.testConnection()).resolves.toBe(false);
+    expect(successLog).not.toHaveBeenCalledWith(expect.stringContaining('Email server connected'));
+    expect(errorLog).toHaveBeenCalledWith(
+      '[Email] Email server unavailable [gmail-api]: missing env vars: GMAIL_API_REFRESH_TOKEN',
+    );
   });
 });
