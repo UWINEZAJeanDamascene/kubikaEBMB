@@ -5,6 +5,7 @@ const { resolveUserRoles } = require('./authorize');
 const { requestIp, writePosAuditLog, withPosAuditCorrelation } = require('../services/posAuditService');
 const { getPosSessionPermissionCandidates } = require('../utils/posPermissionCompatibility');
 const { PHARMACY_PERMISSIONS, PHARMACY_ROLES } = require('../services/posPharmacyFeatureRegistry');
+const { getRequiredSidebarIds, posFeatureForType } = require('./modulePermissionFallback');
 
 const CASHIER_POS_PERMISSIONS = [
   'pos.till.sell',
@@ -229,7 +230,13 @@ async function resolvePosSession(req, allowedStatuses = ['active']) {
     }),
     prisma.company.findUnique({
       where: { id: String(claims.companyId) },
-      select: { id: true, isActive: true, approvalStatus: true },
+      select: {
+        id: true,
+        isActive: true,
+        approvalStatus: true,
+        featureAccess: true,
+        subscriptionModules: true,
+      },
     }),
     prisma.systemSettings.findUnique({
       where: { companyId: String(claims.companyId) },
@@ -429,6 +436,35 @@ function requirePosSession({ allowedStatuses = ['active'] } = {}) {
           message: 'The signed-in workspace does not match this POS register.',
         });
       }
+
+      const featureAccess = context.company.featureAccess || {};
+      const tillType = String(context.register.systemTillType || 'retail').trim().toLowerCase();
+      const tillFeature = posFeatureForType(tillType) || 'pos_retail';
+      const requiredFeatureIsDisabled = (key) => Object.keys(featureAccess).length > 0
+        && Object.prototype.hasOwnProperty.call(featureAccess, key)
+        && featureAccess[key] === false;
+      if (requiredFeatureIsDisabled('sales') || requiredFeatureIsDisabled(tillFeature)) {
+        return res.status(404).json({
+          success: false,
+          code: 'MODULE_NOT_FOUND',
+          message: 'This POS till is not included in the company package.',
+        });
+      }
+
+      const packageModules = context.company.subscriptionModules || [];
+      const hasExplicitSidebarPackage = packageModules.some((moduleName) => String(moduleName).startsWith('sidebar:'))
+        || packageModules.includes('sidebar:__none__');
+      if (hasExplicitSidebarPackage) {
+        const allowedSidebarIds = getRequiredSidebarIds(req, '/pos', context.register.systemTillType);
+        if (allowedSidebarIds.length > 0 && !allowedSidebarIds.some((moduleId) => packageModules.includes(moduleId))) {
+          return res.status(404).json({
+            success: false,
+            code: 'MODULE_NOT_FOUND',
+            message: 'This POS feature is not included in the company package.',
+          });
+        }
+      }
+
       req.posAuthContext = context;
       req.posSession = context.session;
       req.posRegister = context.register;

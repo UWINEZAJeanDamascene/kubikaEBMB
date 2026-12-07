@@ -69,8 +69,19 @@ const FEATURE_KEYS = [
   'projects',
   'fixed_assets',
   'ai_assistant',
-  'integrations'
+  'integrations',
+  'pos_retail',
+  'pos_wholesale',
+  'pos_pharmacy',
+  'pos_restaurant'
 ];
+
+const POS_ACTIVITY_FEATURES = new Set([
+  'pos_retail',
+  'pos_wholesale',
+  'pos_pharmacy',
+  'pos_restaurant'
+]);
 
 async function loadPlanFeatures() {
   try {
@@ -96,7 +107,9 @@ function buildFeatureAccess(plan, overrides = {}) {
   return FEATURE_KEYS.reduce((acc, key) => {
     acc[key] = Object.prototype.hasOwnProperty.call(overrides, key)
       ? Boolean(overrides[key])
-      : included.has(key);
+      // Preserve the pre-package behavior for existing and newly registered
+      // tenants until the platform administrator assigns a specific till.
+      : POS_ACTIVITY_FEATURES.has(key) || included.has(key);
     return acc;
   }, {});
 }
@@ -338,7 +351,10 @@ class CompanyService {
         isActive: false,
         subscriptionPlan: selectedPlan,
         subscriptionStatus: 'active',
-        featureAccess: buildFeatureAccess(selectedPlan),
+        featureAccess: buildFeatureAccess(selectedPlan, Object.fromEntries(
+          [...POS_ACTIVITY_FEATURES].map((key) => [key, false]),
+        )),
+        subscriptionModules: ['sidebar:__none__'],
         registrationRejectionReason: null,
       },
     });

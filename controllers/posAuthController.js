@@ -21,6 +21,7 @@ const {
   hasPosPermission,
 } = require('../middleware/posAuthMiddleware');
 const { requestIp, writePosAuditLog, writePosDenialAudit } = require('../services/posAuditService');
+const { getRequiredSidebarIds, posFeatureForType } = require('../middleware/modulePermissionFallback');
 
 const ACTIVE_SESSION_STATUSES = ['active', 'locked'];
 
@@ -158,7 +159,13 @@ async function findActiveCompanyUser(companyId, userId) {
   if (!user) return null;
   const company = await prisma.company.findUnique({
     where: { id: String(companyId) },
-    select: { id: true, isActive: true, approvalStatus: true },
+    select: {
+      id: true,
+      isActive: true,
+      approvalStatus: true,
+      featureAccess: true,
+      subscriptionModules: true,
+    },
   });
   if (!company?.isActive || company.approvalStatus !== 'approved') return null;
   return { user, company };
@@ -366,6 +373,26 @@ exports.pinLogin = async (req, res, next) => {
         metadata: { flow: 'pin_login', reason: 'POS_CASHIER_UNAVAILABLE' },
       });
       return res.status(401).json({ success: false, code: 'POS_CASHIER_UNAVAILABLE', message: 'Cashier is unavailable for this company.' });
+    }
+
+    const featureAccess = identity.company.featureAccess || {};
+    const tillType = String(register.systemTillType || 'retail').trim().toLowerCase();
+    const tillFeature = posFeatureForType(tillType) || 'pos_retail';
+    const featureIsDisabled = (key) => Object.prototype.hasOwnProperty.call(featureAccess, key)
+      && featureAccess[key] === false;
+    const packageModules = identity.company.subscriptionModules || [];
+    const hasExplicitSidebarPackage = packageModules.some((moduleName) => String(moduleName).startsWith('sidebar:'))
+      || packageModules.includes('sidebar:__none__');
+    const requiredSidebarIds = hasExplicitSidebarPackage
+      ? getRequiredSidebarIds(req, '/pos', register.systemTillType)
+      : [];
+    if (featureIsDisabled('sales') || featureIsDisabled(tillFeature)
+      || (hasExplicitSidebarPackage && !requiredSidebarIds.some((moduleId) => packageModules.includes(moduleId)))) {
+      return res.status(404).json({
+        success: false,
+        code: 'MODULE_NOT_FOUND',
+        message: 'This POS till is not included in the company package.',
+      });
     }
 
     const verified = await verifyRegisterPin({
