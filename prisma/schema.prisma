@@ -1025,6 +1025,7 @@ model Company {
   taxes                             Tax[]
   tillSessions                      TillSession[]
   posRegisters                      PosRegister[]
+  posSupermarketFavorites           PosSupermarketFavorite[]
   posDevices                        PosDevice[]
   pharmacyPatients                  PharmacyPatient[]
   pharmacyInsuranceProviders        PharmacyInsuranceProvider[]
@@ -3173,6 +3174,24 @@ model RestaurantRegisterFavorite {
   @@map("restaurant_register_favorites")
 }
 
+model PosSupermarketFavorite {
+  id          String    @id @db.Char(24)
+  companyId   String    @map("company_id") @db.Char(24)
+  warehouseId String?   @map("warehouse_id") @db.Char(24)
+  ownerType   String    @map("owner_type") @db.VarChar(16)
+  ownerId     String    @map("owner_id") @db.Char(24)
+  productId   String    @map("product_id") @db.Char(24)
+  createdById String?   @map("created_by_id") @db.Char(24)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  company     Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  warehouse   Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  product     Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, ownerType, ownerId, productId], map: "pos_supermarket_favorites_scope_product_key")
+  @@index([companyId, ownerType, ownerId], map: "pos_supermarket_favorites_scope_idx")
+  @@map("pos_supermarket_favorites")
+}
+
 model RestaurantMenuVariant {
   id           String   @id @db.Char(24)
   companyId    String   @map("company_id") @db.Char(24)
@@ -3708,6 +3727,7 @@ model Warehouse {
   stockBatches            StockBatch[]
   pharmacyColdStorageUnits PharmacyColdStorageUnit[]
   pharmacyBranchProfile    PharmacyBranchProfile?
+  posSupermarketFavorites  PosSupermarketFavorite[]
   stockLevels             StockLevel[]
   stockMovements          StockMovement[]
   stockSerialNumbers      StockSerialNumber[]
@@ -4020,6 +4040,7 @@ model Product {
   priceListItems        PriceListItem[]
   pharmacyControlledLedgerEntries PharmacyControlledLedgerEntry[]
   pharmacyInsuranceFormularyItems PharmacyInsuranceFormularyItem[]
+  posSupermarketFavorites         PosSupermarketFavorite[]
 
   @@unique([companyId, sku])
   @@index([companyId])

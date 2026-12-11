@@ -256,27 +256,57 @@ async function consumeOfflineTrackedBatches(
   };
 }
 
-async function findAvailableSerialsOutsideQuarantine({ companyId, productId, warehouseId, serialNumbers }) {
+async function findAvailableSerialsOutsideQuarantine({ companyId, productId, warehouseId, serialNumbers, limit }) {
   const pageSize = 500;
-  const candidates = [];
-  for (let offset = 0; offset < serialNumbers.length; offset += pageSize) {
-    const serialChunk = serialNumbers.slice(offset, offset + pageSize);
-    const rows = await StockSerialNumber.find({ company: companyId, product: productId, warehouse: warehouseId, serialNo: { $in: serialChunk }, status: { $in: ['in_stock', 'returned'] } })
-      .select('_id serialNo batch').limit(serialChunk.length).lean();
-    candidates.push(...rows);
+  const explicitSerials = Array.isArray(serialNumbers) && serialNumbers.length > 0;
+  const requestedLimit = Number(limit);
+  if (!explicitSerials && (!Number.isInteger(requestedLimit) || requestedLimit < 1)) return [];
+
+  async function excludeQuarantined(candidates) {
+    const batchIds = [...new Set(candidates.map((serial) => String(serial.batch?._id || serial.batch?.id || serial.batch || '')).filter(Boolean))];
+    const quarantinedBatchIds = new Set();
+    for (let offset = 0; offset < batchIds.length; offset += pageSize) {
+      const batchChunk = batchIds.slice(offset, offset + pageSize);
+      const rows = await StockBatch.find({ company: companyId, _id: { $in: batchChunk }, isQuarantined: true, qtyOnHand: { $gt: 0 } })
+        .select('_id').limit(batchChunk.length).lean();
+      for (const batch of rows) quarantinedBatchIds.add(String(batch._id));
+    }
+    return candidates.filter((serial) => {
+      const batchId = String(serial.batch?._id || serial.batch?.id || serial.batch || '');
+      return !batchId || !quarantinedBatchIds.has(batchId);
+    });
   }
-  const batchIds = [...new Set(candidates.map((serial) => String(serial.batch?._id || serial.batch?.id || serial.batch || '')).filter(Boolean))];
-  const quarantinedBatchIds = new Set();
-  for (let offset = 0; offset < batchIds.length; offset += pageSize) {
-    const batchChunk = batchIds.slice(offset, offset + pageSize);
-    const rows = await StockBatch.find({ company: companyId, _id: { $in: batchChunk }, isQuarantined: true, qtyOnHand: { $gt: 0 } })
-      .select('_id').limit(batchChunk.length).lean();
-    for (const batch of rows) quarantinedBatchIds.add(String(batch._id));
+
+  const query = {
+    company: companyId,
+    product: productId,
+    warehouse: warehouseId,
+    status: { $in: ['in_stock', 'returned'] },
+  };
+  if (explicitSerials) {
+    const candidates = [];
+    for (let offset = 0; offset < serialNumbers.length; offset += pageSize) {
+      const serialChunk = serialNumbers.slice(offset, offset + pageSize);
+      const rows = await StockSerialNumber.find({ ...query, serialNo: { $in: serialChunk } })
+        .select('_id serialNo batch').limit(serialChunk.length).lean();
+      candidates.push(...rows);
+    }
+    return excludeQuarantined(candidates);
   }
-  return candidates.filter((serial) => {
-    const batchId = String(serial.batch?._id || serial.batch?.id || serial.batch || '');
-    return !batchId || !quarantinedBatchIds.has(batchId);
-  });
+
+  const available = [];
+  for (let offset = 0; available.length < requestedLimit; offset += pageSize) {
+    const candidates = await StockSerialNumber.find(query)
+      .select('_id serialNo batch')
+      .sort({ createdAt: 1, serialNo: 1 })
+      .skip(offset)
+      .limit(pageSize)
+      .lean();
+    if (!candidates.length) break;
+    available.push(...await excludeQuarantined(candidates));
+    if (candidates.length < pageSize) break;
+  }
+  return available.slice(0, requestedLimit);
 }
 
 module.exports = {

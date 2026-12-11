@@ -21,11 +21,12 @@ describe('POS discount settings', () => {
       },
       rules: [],
       discountReasons: [],
-      systemTillTypes: ['retail', 'restaurant', 'pharmacy'],
+      systemTillTypes: ['retail', 'restaurant', 'pharmacy', 'supermarket'],
       tillTypeFeatures: {
         retail: { manualDiscounts: true, promotions: true, vouchers: true, customerCredit: true },
         restaurant: { manualDiscounts: true, promotions: true, vouchers: true, customerCredit: true },
         pharmacy: { manualDiscounts: true, promotions: true, vouchers: true, customerCredit: true },
+        supermarket: { manualDiscounts: true, promotions: true, vouchers: true, customerCredit: true },
       },
       registerLabels: [],
     });
@@ -62,12 +63,29 @@ describe('POS discount settings', () => {
       registerLabels: [],
     });
 
-    expect(settings.systemTillTypes).toEqual(['retail', 'restaurant', 'pharmacy']);
+    expect(settings.systemTillTypes).toEqual(['retail', 'restaurant', 'pharmacy', 'supermarket']);
     expect(getTillTypeFeatures(settings, 'restaurant')).toEqual({
       manualDiscounts: true,
       promotions: true,
       vouchers: true,
       customerCredit: true,
+    });
+  });
+
+  test('provides configured features for the independent supermarket till type', () => {
+    const settings = normalizeDiscountSettings({
+      ...DEFAULT_DISCOUNT_SETTINGS,
+      tillTypeFeatures: {
+        ...DEFAULT_DISCOUNT_SETTINGS.tillTypeFeatures,
+        supermarket: { manualDiscounts: false, promotions: true, vouchers: false, customerCredit: false },
+      },
+    });
+
+    expect(getTillTypeFeatures(settings, 'supermarket')).toEqual({
+      manualDiscounts: false,
+      promotions: true,
+      vouchers: false,
+      customerCredit: false,
     });
   });
 

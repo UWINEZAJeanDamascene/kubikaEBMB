@@ -75,8 +75,10 @@ describe('POS discount settings controller', () => {
     await controller.updateSettings(request({ body: settings }), res, (error) => { throw error; });
 
     expect(res.statusCode).toBe(200);
-    expect(res.body.data).toEqual({
-      ...settings,
+    expect(res.body.data).toMatchObject({
+      defaultLimits: settings.defaultLimits,
+      discountReasons: settings.discountReasons,
+      registerLabels: settings.registerLabels,
       rules: [{
         ...settings.rules[0],
         limits: {
@@ -85,6 +87,13 @@ describe('POS discount settings controller', () => {
           maxSaleDiscountRwf: null,
         },
       }],
+    });
+    expect(res.body.data.systemTillTypes).toContain('supermarket');
+    expect(res.body.data.tillTypeFeatures.supermarket).toEqual({
+      manualDiscounts: true,
+      promotions: true,
+      vouchers: true,
+      customerCredit: true,
     });
     expect(tx.role.findMany).toHaveBeenCalledWith({
       where: { id: { in: [ROLE_ID] }, OR: [{ companyId: COMPANY_ID }, { companyId: null }] },

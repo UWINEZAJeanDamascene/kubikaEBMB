@@ -32,6 +32,10 @@ jest.mock('../services/posOfflineCapabilityService', () => ({
     id: 'snapshot-1',
     issuedAt: Date.parse('2026-10-15T00:00:00.000Z'),
     expiresAt: Date.parse('2026-10-16T00:00:00.000Z'),
+    warehouseId: 'store-1',
+    tillSessionId: 'till-1',
+    posShiftId: 'shift-1',
+    paymentFlow: 'LEGACY',
   })),
 }));
 jest.mock('../services/posOfflineReceiptNumberService', () => ({
@@ -85,6 +89,8 @@ describe('POS offline sync operation processing', () => {
     $executeRawUnsafe: jest.fn(),
     $transaction: jest.fn(async (callback) => callback({})),
     posDevice: { update: jest.fn().mockResolvedValue({}) },
+    posShift: { findFirst: jest.fn() },
+    tillSession: { findFirst: jest.fn() },
   };
   const request = {
     posAuthContext: {
@@ -182,6 +188,8 @@ describe('POS offline sync operation processing', () => {
       return 1;
     });
     db.posDevice.update.mockReset().mockResolvedValue({});
+    db.posShift.findFirst.mockReset();
+    db.tillSession.findFirst.mockReset();
     prisma.systemSettings.findUnique.mockReset().mockResolvedValue({ posRolePermissions: {} });
     prisma.user.findFirst.mockReset().mockResolvedValue({
       id: 'manager-1',
@@ -210,6 +218,89 @@ describe('POS offline sync operation processing', () => {
     restaurantOrderService.cancelReservation.mockReset();
     restaurantBillService.issueBill.mockReset();
     restaurantBillService.settleBill.mockReset();
+  });
+
+  test('binds a Supermarket offline sale to its signed snapshot, open cashier till, and matching shift', async () => {
+    const supermarketRequest = {
+      ...request,
+      posAuthContext: {
+        ...request.posAuthContext,
+        register: { ...request.posAuthContext.register, systemTillType: 'supermarket' },
+      },
+    };
+    const openedAt = new Date('2026-10-15T08:00:00.000Z');
+    db.$queryRawUnsafe.mockResolvedValueOnce([{
+      warehouseId: 'store-1',
+      tillSessionId: 'till-1',
+      expiresAt: new Date('2026-10-16T00:00:00.000Z'),
+    }]);
+    db.posShift.findFirst.mockResolvedValueOnce({ id: 'shift-1', openedAt });
+    db.tillSession.findFirst.mockResolvedValueOnce({
+      id: 'till-1',
+      openedAt,
+      openingFloat: 1000,
+      status: 'open',
+    });
+
+    await expect(_private.executeSale(supermarketRequest, operation({
+      payload: {
+        warehouseId: 'store-1',
+        offlineSnapshotCapability: 'signed-snapshot',
+        displayTotal: 1200,
+        paymentMethod: 'cash',
+        paymentAmount: 1200,
+        payments: [{ paymentMethod: 'cash', amount: 1200 }],
+        items: [{ productId: 'product-1', quantity: 1 }],
+      },
+    }))).resolves.toMatchObject({ _id: 'invoice-1' });
+
+    expect(db.posShift.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ companyId: 'company-1', registerId: 'register-1', openedById: 'pos-cashier-2' }),
+    }));
+    expect(db.tillSession.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: 'till-1', registerId: 'POS-1', status: 'open' }),
+    }));
+    expect(createDirectSale).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: expect.objectContaining({
+          tillSession: expect.objectContaining({ id: 'till-1', openingFloat: 1000 }),
+        }),
+      }),
+      expect.anything(),
+      expect.any(Function),
+    );
+  });
+
+  test('refuses to dispatch a Supermarket offline sale when its cashier till and shift no longer match', async () => {
+    const supermarketRequest = {
+      ...request,
+      posAuthContext: {
+        ...request.posAuthContext,
+        register: { ...request.posAuthContext.register, systemTillType: 'supermarket' },
+      },
+    };
+    const openedAt = new Date('2026-10-15T08:00:00.000Z');
+    db.$queryRawUnsafe.mockResolvedValueOnce([{
+      warehouseId: 'store-1',
+      tillSessionId: 'till-1',
+      expiresAt: new Date('2026-10-16T00:00:00.000Z'),
+    }]);
+    db.posShift.findFirst.mockResolvedValueOnce({ id: 'different-shift', openedAt });
+    db.tillSession.findFirst.mockResolvedValueOnce({ id: 'till-1', openedAt, status: 'open' });
+
+    await expect(_private.executeSale(supermarketRequest, operation({
+      payload: {
+        warehouseId: 'store-1',
+        offlineSnapshotCapability: 'signed-snapshot',
+        displayTotal: 1200,
+        paymentMethod: 'cash',
+        paymentAmount: 1200,
+        payments: [{ paymentMethod: 'cash', amount: 1200 }],
+        items: [{ productId: 'product-1', quantity: 1 }],
+      },
+    }))).rejects.toMatchObject({ code: 'POS_SUPERMARKET_SHIFT_CHANGED', statusCode: 409 });
+
+    expect(createDirectSale).not.toHaveBeenCalled();
   });
 
   test('holds manager-approved offline actions for review without auto-posting', async () => {
@@ -984,6 +1075,26 @@ describe('POS offline sync operation processing', () => {
       expect.any(String),
     );
     expect(createDirectSale).not.toHaveBeenCalled();
+  });
+
+  test('allows an unsupported-version operation to sync when retried with the supported version', async () => {
+    const unsupportedOperation = operation({ appVersion: 'unknown' });
+
+    await expect(_private.processOperation(request, unsupportedOperation)).resolves.toMatchObject({
+      operationId: unsupportedOperation.operationId,
+      status: 'needs_review',
+      error: { code: 'POS_SYNC_VERSION_UNSUPPORTED' },
+    });
+    expect(storedOperation).toBeNull();
+    expect(createDirectSale).not.toHaveBeenCalled();
+
+    const correctedOperation = operation({ appVersion: '0.0.1' });
+    await expect(_private.processOperation(request, correctedOperation)).resolves.toMatchObject({
+      operationId: correctedOperation.operationId,
+      status: 'synced',
+      result: { _id: 'invoice-1', referenceNo: 'INV-2026-00001' },
+    });
+    expect(createDirectSale).toHaveBeenCalledTimes(1);
   });
 
   test('quarantines a changed payload when an operation ID was already processed', async () => {

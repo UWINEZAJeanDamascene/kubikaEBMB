@@ -5,7 +5,7 @@ const ROLE_ONLY_MOUNTS = new Set([
   '/auth', '/companies', '/access', '/backups', '/subscriptions', '/testimonials',
 ]);
 
-const POS_ACTIVITY_FEATURES = ['pos_retail', 'pos_wholesale', 'pos_pharmacy', 'pos_restaurant'];
+const POS_ACTIVITY_FEATURES = ['pos_retail', 'pos_wholesale', 'pos_pharmacy', 'pos_restaurant', 'pos_supermarket'];
 const TENANT_FEATURE_BY_MOUNT = new Map([
   ['/products', 'inventory'], ['/categories', 'inventory'], ['/stock', 'inventory'],
   ['/stock/warehouses', 'inventory'], ['/stock/advanced', 'inventory'], ['/stock-transfers', 'inventory'],
@@ -70,6 +70,7 @@ function posFeatureForType(value) {
   if (type === 'restaurant' || type === 'bar' || type === 'resto') return 'pos_restaurant';
   if (type === 'wholesale' || type === 'wholesaler') return 'pos_wholesale';
   if (type === 'retail') return 'pos_retail';
+  if (type === 'supermarket') return 'pos_supermarket';
   return null;
 }
 
@@ -164,6 +165,9 @@ const SIDEBAR_IDS_BY_API_MOUNT = new Map([
 
 function posSidebarIds(req, systemTillType) {
   const path = String(req.path || '').toLowerCase();
+  if (path.includes('/supermarket')) {
+    return [sidebarAccessId('supermarket-till', '/pos/supermarket/till')];
+  }
   if (path.includes('/restaurant')) {
     if (path.includes('/display/bar') || path.includes('/stations/bar')) return [sidebarAccessId('restaurant-till', '/pos/restaurant/display/bar')];
     if (path.includes('/display/grill') || path.includes('/stations/grill')) return [sidebarAccessId('restaurant-till', '/pos/restaurant/display/grill')];
@@ -200,6 +204,7 @@ function posSidebarIds(req, systemTillType) {
     const requestedTillFeature = posFeatureForType(requestedTillType);
     if (requestedTillFeature === 'pos_restaurant') return [sidebarAccessId('restaurant-till', '/pos/restaurant/orders')];
     if (requestedTillFeature === 'pos_pharmacy') return [sidebarAccessId('pharmacy-till', '/pos/pharmacy/till')];
+    if (requestedTillFeature === 'pos_supermarket') return [sidebarAccessId('supermarket-till', '/pos/supermarket/till')];
     return [sidebarAccessId('pos-till', '/pos/auth')];
   }
   if (path.startsWith('/till')) {
@@ -209,6 +214,7 @@ function posSidebarIds(req, systemTillType) {
   const requestedTillFeature = posFeatureForType(requestedTillType);
   if (requestedTillFeature === 'pos_restaurant') return [sidebarAccessId('restaurant-till', '/pos/restaurant/orders')];
   if (requestedTillFeature === 'pos_pharmacy') return [sidebarAccessId('pharmacy-till', '/pos/pharmacy/checkout')];
+  if (requestedTillFeature === 'pos_supermarket') return [sidebarAccessId('supermarket-till', '/pos/supermarket/till')];
   if (requestedTillFeature === 'pos_retail' || requestedTillFeature === 'pos_wholesale') {
     return [sidebarAccessId('pos-till', '/pos/till')];
   }
@@ -285,6 +291,7 @@ function createTenantPackageMiddleware() {
     if (isPosMount) {
       if (routePath.includes('/restaurant') || routePath.includes('/bar')) posFeature = 'pos_restaurant';
       else if (routePath.includes('/pharmacy')) posFeature = 'pos_pharmacy';
+      else if (routePath.includes('/supermarket')) posFeature = 'pos_supermarket';
       else if (explicitTillType) posFeature = posFeatureForType(explicitTillType);
       if (!posFeature) requireAnyPos = true;
     }

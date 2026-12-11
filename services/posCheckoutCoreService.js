@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('crypto');
+const MAX_POS_LINE_QUANTITY = 999_999_999_999_999.875;
 
 function roundMoney(value) {
   return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
@@ -20,6 +21,17 @@ function calculatePosLineAmounts({ quantity, unitPrice, discountPct, taxRate }) 
   const taxAmount = roundMoney(netAmount * (taxRate / 100));
   const lineTotal = roundMoney(netAmount + taxAmount);
   return { subtotal, discountAmount, netAmount, taxAmount, lineTotal };
+}
+
+function isValidPosQuantity(value) {
+  const quantity = Number(value);
+  if (!Number.isFinite(quantity) || quantity <= 0 || quantity > MAX_POS_LINE_QUANTITY) return false;
+  const match = String(value).trim().match(/^(\d+)(?:\.(\d*))?(?:e([+-]?\d+))?$/i);
+  if (!match) return false;
+  const exponent = Number(match[3] || 0);
+  if (!Number.isSafeInteger(exponent)) return false;
+  const significantFraction = (match[2] || '').replace(/0+$/, '').length;
+  return Math.max(0, significantFraction - exponent) <= 4;
 }
 
 function hashPosSalePayload(payload) {
@@ -125,6 +137,7 @@ function lineValuesMatch(saved, calculated) {
 module.exports = {
   calculatePosLineAmounts,
   hashPosSalePayload,
+  isValidPosQuantity,
   lineValuesMatch,
   pendingCheckoutPayload,
   resolveProductTaxRate,

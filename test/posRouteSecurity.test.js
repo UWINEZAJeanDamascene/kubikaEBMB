@@ -1,6 +1,7 @@
 'use strict';
 
 const { audit, ROUTERS } = require('../scripts/check-pos-route-security');
+const { getRequiredSidebarIds, posFeatureForType } = require('../middleware/modulePermissionFallback');
 
 describe('POS route security inventory', () => {
   const routes = audit();
@@ -48,6 +49,82 @@ describe('POS route security inventory', () => {
     expect(pharmacySessionRoutes.filter((route) => (
       !route.middleware.includes('requirePharmacyRegister')
     ))).toEqual([]);
+  });
+
+  test('Supermarket access requires a POS session, Supermarket register, and cashier permission', () => {
+    const route = routes.find((entry) => entry.key === 'GET /api/pos/supermarket/access');
+    expect(route).toMatchObject({
+      authentication: 'POS_SESSION',
+      authorization: 'ROUTE_PERMISSION',
+      idempotency: 'READ_ONLY',
+    });
+    expect(route.middleware).toContain('requireSupermarketRegister');
+    expect(route.middleware).toContain("requirePermission('pos.till.sell')");
+    expect(posFeatureForType('supermarket')).toBe('pos_supermarket');
+    expect(getRequiredSidebarIds({ path: '/supermarket/access' }, '/pos', 'supermarket'))
+      .toEqual(['sidebar:supermarket-till:/pos/supermarket/till']);
+  });
+
+  test('Supermarket catalog reads are session- and register-scoped; shared favorites require manager permission', () => {
+    for (const key of [
+      'GET /api/pos/supermarket/catalog',
+      'GET /api/pos/supermarket/catalog/scan',
+      'GET /api/pos/supermarket/categories',
+    ]) {
+      const route = routes.find((entry) => entry.key === key);
+      expect(route).toMatchObject({
+        authentication: 'POS_SESSION',
+        authorization: 'ROUTE_PERMISSION',
+        idempotency: 'READ_ONLY',
+      });
+      expect(route.middleware).toContain('requireSupermarketRegister');
+      expect(route.middleware).toContain("requirePermission('pos.till.sell')");
+    }
+
+    for (const key of [
+      'PUT /api/pos/supermarket/favorites/store/:productId',
+      'DELETE /api/pos/supermarket/favorites/store/:productId',
+    ]) {
+      const route = routes.find((entry) => entry.key === key);
+      expect(route).toMatchObject({
+        authentication: 'POS_SESSION',
+        authorization: 'ROUTE_PERMISSION',
+        idempotency: 'SHARED_IDEMPOTENCY',
+      });
+      expect(route.middleware).toContain("requirePermission('pos.admin.settings')");
+    }
+  });
+
+  test('Supermarket checkout mutations are scoped to the Supermarket register and idempotent', () => {
+    for (const key of [
+      'POST /api/pos/supermarket/checkout',
+      'POST /api/pos/supermarket/pending-sale',
+      'POST /api/pos/supermarket/sales/:saleId/payments',
+      'POST /api/pos/supermarket/sales/:saleId/mobile-money',
+      'POST /api/pos/supermarket/sales/:saleId/complete',
+    ]) {
+      const route = routes.find((entry) => entry.key === key);
+      expect(route).toMatchObject({
+        authentication: 'POS_SESSION',
+        authorization: 'ROUTE_PERMISSION',
+        idempotency: 'SHARED_IDEMPOTENCY',
+      });
+      expect(route.middleware).toContain('requireSupermarketRegister');
+      expect(route.middleware).toContain("requirePermission('pos.till.sell')");
+      expect(route.middleware).toContain("requirePermission('pos.payment.take')");
+    }
+  });
+
+  test('Supermarket pending-sale recovery is register-scoped and cashier-authorized', () => {
+    const route = routes.find((entry) => entry.key === 'GET /api/pos/supermarket/shifts/:shiftId/pending-sales');
+    expect(route).toMatchObject({
+      authentication: 'POS_SESSION',
+      authorization: 'ROUTE_PERMISSION',
+      idempotency: 'READ_ONLY',
+    });
+    expect(route.middleware).toContain('requireSupermarketRegister');
+    expect(route.middleware).toContain("requirePermission('pos.till.sell')");
+    expect(route.middleware).toContain("requirePermission('pos.payment.take')");
   });
 
   test('print-agent routes use agent authentication or signed-document capabilities', () => {
@@ -207,6 +284,12 @@ describe('POS route security inventory', () => {
     });
     expect(routes.find((route) => route.key === 'GET /api/sales-legacy/receipt/:invoiceId')?.authentication)
       .toBe('ERP_SESSION');
+    expect(routes.find((route) => route.key === 'POST /api/sales-legacy/offline-snapshot')).toMatchObject({
+      authentication: 'POS_SESSION',
+      authorization: 'ROUTE_PERMISSION',
+      tenantScope: 'POS_SESSION_COMPANY_BOUND',
+      registerScope: 'POS_SESSION_REGISTER_BOUND',
+    });
     expect(routes.find((route) => route.key === 'POST /api/sales-legacy/offline-sync/push')?.authentication)
       .toBe('POS_SESSION+DEVICE_OR_PROTOCOL');
     // Credit-note routes select ERP permission or POS cashier identity inside

@@ -73,7 +73,10 @@ const FEATURE_KEYS = [
   'pos_retail',
   'pos_wholesale',
   'pos_pharmacy',
-  'pos_restaurant'
+  'pos_restaurant',
+  // Supermarket is opt-in by the platform administrator. Keep it outside
+  // POS_ACTIVITY_FEATURES so older tenants do not gain this till implicitly.
+  'pos_supermarket'
 ];
 
 const POS_ACTIVITY_FEATURES = new Set([
@@ -107,9 +110,12 @@ function buildFeatureAccess(plan, overrides = {}) {
   return FEATURE_KEYS.reduce((acc, key) => {
     acc[key] = Object.prototype.hasOwnProperty.call(overrides, key)
       ? Boolean(overrides[key])
+      // Supermarket is an administrator-assigned activity, never a plan default.
+      : key === 'pos_supermarket'
+        ? false
       // Preserve the pre-package behavior for existing and newly registered
       // tenants until the platform administrator assigns a specific till.
-      : POS_ACTIVITY_FEATURES.has(key) || included.has(key);
+        : POS_ACTIVITY_FEATURES.has(key) || included.has(key);
     return acc;
   }, {});
 }
@@ -1193,4 +1199,5 @@ if (process.env.MONGODB_URI) {
 }
 
 CompanyService.loadPlanFeatures = loadPlanFeatures;
+CompanyService.buildFeatureAccess = buildFeatureAccess;
 module.exports = CompanyService;

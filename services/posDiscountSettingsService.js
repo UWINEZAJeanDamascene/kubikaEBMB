@@ -18,7 +18,7 @@ const DEFAULT_TILL_TYPE_FEATURES = Object.freeze({
   vouchers: true,
   customerCredit: true,
 });
-const DEFAULT_SYSTEM_TILL_TYPES = Object.freeze(['retail', 'restaurant', 'pharmacy']);
+const DEFAULT_SYSTEM_TILL_TYPES = Object.freeze(['retail', 'restaurant', 'pharmacy', 'supermarket']);
 
 const DEFAULT_DISCOUNT_SETTINGS = Object.freeze({
   defaultLimits: Object.freeze({
@@ -33,6 +33,7 @@ const DEFAULT_DISCOUNT_SETTINGS = Object.freeze({
     retail: DEFAULT_TILL_TYPE_FEATURES,
     restaurant: DEFAULT_TILL_TYPE_FEATURES,
     pharmacy: DEFAULT_TILL_TYPE_FEATURES,
+    supermarket: DEFAULT_TILL_TYPE_FEATURES,
   }),
   registerLabels: Object.freeze([]),
 });

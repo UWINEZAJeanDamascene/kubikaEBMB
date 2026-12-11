@@ -293,10 +293,32 @@ describe('POS E2E — checkout (sales-legacy)', () => {
     TillSession.findOne.mockResolvedValue(null);
     dbClient.mockReturnValue(emptyCheckoutDb());
     const res = mockRes();
-    await createDirectSale(makeReq({ body: checkoutBody() }), res, jest.fn());
+    await createDirectSale(makeReq({ body: checkoutBody({ tillSession: null }) }), res, jest.fn());
     expect(res.statusCode).toBe(400);
     expect(res.body.code).toBe('POS_SHIFT_REQUIRED');
     expect(res.body.message).toMatch(/Open this register shift/i);
+  });
+
+  test('rejects a checkout whose supplied till session is no longer open', async () => {
+    CurrencyService.getCompanyBase.mockResolvedValue('RWF');
+    TillSession.findOne.mockResolvedValue(null);
+    dbClient.mockReturnValue(emptyCheckoutDb());
+    const tillSessionId = 'f'.repeat(24);
+    const res = mockRes();
+
+    await createDirectSale(makeReq({
+      body: checkoutBody({ tillSession: { id: tillSessionId } }),
+    }), res, jest.fn());
+
+    expect(TillSession.findOne).toHaveBeenCalledWith({
+      company: IDS.company,
+      registerId: IDS.registerId,
+      status: 'open',
+      _id: tillSessionId,
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.body.code).toBe('POS_TILL_SESSION_CHANGED');
+    expect(Invoice.create).not.toHaveBeenCalled();
   });
 
   test('rejects checkout from an unpaired device before reading or creating a sale', async () => {

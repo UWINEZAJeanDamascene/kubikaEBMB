@@ -1,6 +1,7 @@
 const {
   calculatePosLineAmounts,
   hashPosSalePayload,
+  isValidPosQuantity,
   lineValuesMatch,
   pendingCheckoutPayload,
   resolveProductTaxRate,
@@ -24,6 +25,25 @@ describe('POS checkout core service', () => {
     expect(resolveProductTaxRate({ taxCode: 'b' })).toBe(18);
     expect(resolveProductTaxRate({ ebm: { taxTyCd: 'B' } })).toBe(18);
     expect(resolveProductTaxRate({ taxCode: 'A' })).toBe(0);
+  });
+
+  test.each([
+    [1, true],
+    [0.125, true],
+    [0.0001, true],
+    [1.2345, true],
+    ['1.234500', true],
+    ['1e-4', true],
+    [999_999_999_999_999.875, true],
+    [0, false],
+    [-1, false],
+    [0.00001, false],
+    ['1.23456', false],
+    [Infinity, false],
+    [1_000_000_000_000_000, false],
+    [Number.MAX_SAFE_INTEGER + 1, false],
+  ])('validates sale quantity precision for %s', (quantity, expected) => {
+    expect(isValidPosQuantity(quantity)).toBe(expected);
   });
 
   test('removes device claim from idempotency hash as before', () => {

@@ -93,6 +93,7 @@ describe('POS offline controller', () => {
     };
     dbClient.mockReturnValue({
       ...tx,
+      posShift: { findFirst: jest.fn() },
       $transaction: jest.fn(async (callback) => callback(tx)),
     });
   });
@@ -470,6 +471,32 @@ describe('POS offline controller', () => {
     await issueSnapshot(snapshotRequest(), res, (error) => { throw error; });
     expect(res.statusCode).toBe(409);
     expect(TillSession.findOne).toHaveBeenCalledWith(expect.objectContaining({ openedBy: IDS.cashier }));
+    expect(Product.find).not.toHaveBeenCalled();
+  });
+
+  test('requires an open Supermarket shift linked to the active cashier till before issuing a snapshot', async () => {
+    SystemSettingsService.get.mockResolvedValue({ pos_offline_enabled: true });
+    findClaimedRegister.mockResolvedValue({
+      id: IDS.register,
+      code: IDS.registerCode,
+      systemTillType: 'supermarket',
+    });
+    Warehouse.findOne.mockReturnValue({ lean: jest.fn().mockResolvedValue({ _id: IDS.warehouse }) });
+    TillSession.findOne.mockReturnValue({
+      lean: jest.fn().mockResolvedValue({ _id: IDS.till, openedAt: new Date('2027-01-05T10:00:00.000Z') }),
+    });
+    const res = response();
+    await issueSnapshot(snapshotRequest(), res, (error) => { throw error; });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.body.code).toBe('POS_OFFLINE_CONTEXT_UNAVAILABLE');
+    expect(dbClient().posShift.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        companyId: IDS.company,
+        registerId: IDS.register,
+        openedById: IDS.cashier,
+      }),
+    }));
     expect(Product.find).not.toHaveBeenCalled();
   });
 

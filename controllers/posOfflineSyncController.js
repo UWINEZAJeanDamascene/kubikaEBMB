@@ -133,6 +133,78 @@ async function invoke(controller, req) {
   return result.body;
 }
 
+async function bindSupermarketOfflineSaleContext(req, operation, payload) {
+  const context = req.posAuthContext;
+  const claims = verifyCapability(String(payload.offlineSnapshotCapability || ''));
+  const companyId = String(context.company.id);
+  const userId = String(context.session.userId);
+  const registerId = String(context.register.id);
+  const registerCode = String(context.register.code || context.register.id);
+  if (String(claims.companyId) !== companyId
+    || String(claims.userId) !== userId
+    || String(claims.deviceId) !== operation.deviceId
+    || String(claims.registerId) !== registerCode
+    || String(claims.warehouseId) !== String(payload.warehouseId || '')
+    || String(claims.paymentFlow || '') !== operation.paymentFlow) {
+    const error = new Error('The signed offline snapshot does not match this Supermarket sale context.');
+    error.code = 'POS_OFFLINE_CAPABILITY_BINDING_INVALID';
+    error.statusCode = 409;
+    throw error;
+  }
+
+  const snapshots = await dbClient().$queryRawUnsafe(
+    'SELECT warehouse_id AS "warehouseId", till_session_id AS "tillSessionId", expires_at AS "expiresAt" FROM pos_offline_snapshots WHERE id = $1 AND company_id = $2 AND user_id = $3 AND device_id = $4 AND register_id = $5 LIMIT 1',
+    String(claims.id), companyId, userId, operation.deviceId, registerCode,
+  );
+  const snapshot = snapshots[0];
+  if (!snapshot
+    || String(snapshot.warehouseId) !== String(claims.warehouseId)
+    || String(snapshot.tillSessionId) !== String(claims.tillSessionId)
+    || new Date(snapshot.expiresAt).getTime() !== Number(claims.expiresAt)) {
+    const error = new Error('The signed Supermarket offline snapshot is unavailable or expired.');
+    error.code = 'POS_OFFLINE_SNAPSHOT_UNAVAILABLE';
+    error.statusCode = 409;
+    throw error;
+  }
+
+  const [shift, till] = await Promise.all([
+    dbClient().posShift.findFirst({
+      where: {
+        companyId,
+        registerId,
+        openedById: userId,
+        status: { in: ['open', 'reopened'] },
+      },
+      orderBy: { openedAt: 'desc' },
+      select: { id: true, openedAt: true },
+    }),
+    dbClient().tillSession.findFirst({
+      where: {
+        id: String(claims.tillSessionId),
+        companyId,
+        openedById: userId,
+        registerId: registerCode,
+        status: 'open',
+      },
+      select: { id: true, openedAt: true, openingFloat: true, status: true },
+    }),
+  ]);
+  if (!shift || !till
+    || String(shift.id) !== String(claims.posShiftId || '')
+    || new Date(shift.openedAt).getTime() !== new Date(till.openedAt).getTime()) {
+    const error = new Error('The Supermarket shift or cashier till changed after this offline snapshot was issued.');
+    error.code = 'POS_SUPERMARKET_SHIFT_CHANGED';
+    error.statusCode = 409;
+    throw error;
+  }
+  payload.tillSession = {
+    id: String(till.id),
+    openedAt: till.openedAt,
+    openingFloat: Number(till.openingFloat) || 0,
+    status: till.status,
+  };
+}
+
 async function executeSale(req, operation) {
   const payload = {
     ...operation.payload,
@@ -144,6 +216,9 @@ async function executeSale(req, operation) {
     offlineReceiptNumber: operation.payload.offlineReceiptNumber,
     offlinePaymentFlow: operation.paymentFlow,
   };
+  if (String(req.posAuthContext.register?.systemTillType || '').toLowerCase() === 'supermarket') {
+    await bindSupermarketOfflineSaleContext(req, operation, payload);
+  }
   const paymentEntries = Array.isArray(payload.payments) && payload.payments.length
     ? payload.payments
     : [{

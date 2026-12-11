@@ -166,6 +166,19 @@ describe('POS session authorization middleware', () => {
     }));
   });
 
+  test('does not fall back to another POS feature when the Supermarket feature is disabled', async () => {
+    register.systemTillType = 'supermarket';
+    company.featureAccess = { sales: true, pos_supermarket: false };
+    const res = response();
+    const next = jest.fn();
+
+    await requirePosSession()(request({ path: '/supermarket/access' }), res, next);
+
+    expect(res.statusCode).toBe(404);
+    expect(res.body).toMatchObject({ success: false, code: 'MODULE_NOT_FOUND' });
+    expect(next).not.toHaveBeenCalled();
+  });
+
   test('restricts Restaurant POS routes to Restaurant registers', () => {
     const guard = requirePosSystemTillType('restaurant');
     const next = jest.fn();
@@ -203,6 +216,25 @@ describe('POS session authorization middleware', () => {
     guard({ posAuthContext: { register: { systemTillType: 'pharmacy' } } }, pharmacyResponse, next);
     expect(next).toHaveBeenCalledTimes(1);
     expect(pharmacyResponse.body).toBeNull();
+  });
+
+  test('restricts Supermarket POS routes to Supermarket registers', () => {
+    const guard = requirePosSystemTillType('supermarket');
+    const next = jest.fn();
+    const retailResponse = response();
+
+    guard({ posAuthContext: { register: { systemTillType: 'retail' } } }, retailResponse, next);
+    expect(retailResponse.statusCode).toBe(403);
+    expect(retailResponse.body).toMatchObject({
+      success: false,
+      code: 'POS_SYSTEM_TILL_TYPE_INVALID',
+    });
+    expect(next).not.toHaveBeenCalled();
+
+    const supermarketResponse = response();
+    guard({ posAuthContext: { register: { systemTillType: 'supermarket' } } }, supermarketResponse, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(supermarketResponse.body).toBeNull();
   });
 
   test('cashier Pharmacy permissions remain limited to the configured role', async () => {

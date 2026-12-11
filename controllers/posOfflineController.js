@@ -135,13 +135,33 @@ exports.issueSnapshot = async (req, res, next) => {
     if (!warehouse || !till) {
       return res.status(409).json({ success: false, code: 'POS_OFFLINE_CONTEXT_UNAVAILABLE', message: 'An active warehouse and an open till for this cashier are required to create an offline snapshot.' });
     }
+    let supermarketShift = null;
+    if (String(claimedRegister.systemTillType || '').toLowerCase() === 'supermarket') {
+      supermarketShift = await dbClient().posShift.findFirst({
+        where: {
+          companyId,
+          registerId: String(claimedRegister.id),
+          openedById: userId,
+          status: { in: ['open', 'reopened'] },
+        },
+        orderBy: { openedAt: 'desc' },
+        select: { id: true, openedAt: true },
+      });
+      if (!supermarketShift || new Date(supermarketShift.openedAt).getTime() !== new Date(till.openedAt).getTime()) {
+        return res.status(409).json({
+          success: false,
+          code: 'POS_OFFLINE_CONTEXT_UNAVAILABLE',
+          message: 'An open Supermarket shift linked to this cashier till is required to create an offline snapshot.',
+        });
+      }
+    }
 
     const products = await readSnapshotRowsInBatches(
       Product,
       { company: companyId, isActive: true },
       {
         maxRows: MAX_SNAPSHOT_PRODUCTS,
-        select: '_id name sku sellingPrice unit taxRate taxCode isStockable trackingType trackSerialNumbers trackBatch averageCost customFields',
+        select: '_id name sku barcode alternateBarcodes imageUrl imageUrls category sellingPrice unit taxRate taxCode isStockable trackingType trackSerialNumbers trackBatch averageCost wholesale customFields',
       },
     );
     if (products.length > MAX_SNAPSHOT_PRODUCTS) {
@@ -362,6 +382,7 @@ exports.issueSnapshot = async (req, res, next) => {
       registerId,
       warehouseId,
       tillSessionId: String(till._id),
+      ...(supermarketShift ? { posShiftId: String(supermarketShift.id) } : {}),
       paymentFlow,
       receiptNumbers,
       requiresFiscalSubmission,
@@ -391,6 +412,32 @@ exports.issueSnapshot = async (req, res, next) => {
         paymentFlow,
         receiptNumbers,
         productCount: products.length,
+        products: products.map((product) => {
+          const productId = String(product._id);
+          const snapshot = productSnapshots[productId];
+          return {
+            _id: productId,
+            name: snapshot.name,
+            sku: snapshot.sku,
+            barcode: String(product.barcode || ''),
+            alternateBarcodes: Array.isArray(product.alternateBarcodes) ? product.alternateBarcodes : [],
+            imageUrl: product.imageUrl || null,
+            imageUrls: Array.isArray(product.imageUrls) ? product.imageUrls : [],
+            sellingPrice: snapshot.price,
+            standardSellingPrice: snapshot.standardPrice,
+            unit: snapshot.unit,
+            taxRate: snapshot.taxRate,
+            taxCode: snapshot.taxCode,
+            currentStock: snapshot.availableStock,
+            averageCost: snapshot.averageCost,
+            category: product.category || undefined,
+            isStockable: snapshot.isStockable,
+            trackingType: snapshot.trackingType,
+            isAvailable: snapshot.isStockable === false || snapshot.availableStock > 0,
+            supermarketFavorites: { store: false, personal: false },
+            offlineSellable: !Array.isArray(product.wholesale?.tiers) || product.wholesale.tiers.length === 0,
+          };
+        }),
         ...(pharmacyTill ? {
           pharmacySellingUnitsByProduct: Object.fromEntries(Object.entries(productSnapshots)
             .filter(([, snapshot]) => Array.isArray(snapshot.pharmacySellingUnits))

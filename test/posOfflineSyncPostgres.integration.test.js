@@ -1,6 +1,7 @@
 'use strict';
 
 const { generateKeyPairSync, randomBytes } = require('crypto');
+const { issueCapability } = require('../services/posOfflineCapabilityService');
 
 jest.mock('../controllers/salesLegacyController', () => ({
   createDirectSale: jest.fn(),
@@ -77,7 +78,13 @@ function operation(fixture, sequence, operationId, displayTotal = 1200) {
     companyId: fixture.companyId,
     sequence,
     type: 'SALE_COMPLETE',
-    payload: { displayTotal, items: [{ productId: 'product-1', quantity: 1 }] },
+    payload: {
+      displayTotal,
+      paymentAmount: displayTotal,
+      paymentMethod: 'cash',
+      offlineSnapshotCapability: fixture.snapshotCapability,
+      items: [{ productId: 'product-1', quantity: 1 }],
+    },
     deviceTime: new Date().toISOString(),
     schemaVersion: 2,
     paymentFlow: 'LEGACY',
@@ -88,6 +95,55 @@ function operation(fixture, sequence, operationId, displayTotal = 1200) {
   return { ...unsigned, signature: contract.signOperationEnvelope(unsigned, signingKeys.privateKey) };
 }
 
+async function createSnapshot(fixture) {
+  const issuedAt = Date.now() - 1000;
+  const expiresAt = issuedAt + 60 * 60 * 1000;
+  fixture.snapshotId = objectId();
+  fixture.warehouseId = objectId();
+  fixture.tillSessionId = objectId();
+  fixture.snapshotCapability = issueCapability({
+    id: fixture.snapshotId,
+    companyId: fixture.companyId,
+    userId: fixture.userId,
+    deviceId: fixture.deviceId,
+    registerId: fixture.registerId,
+    warehouseId: fixture.warehouseId,
+    tillSessionId: fixture.tillSessionId,
+    fiscalMode: 'none',
+    entitlementVersion: 1,
+    issuedAt,
+    expiresAt,
+  });
+  const snapshotData = {
+    offlinePolicy: {
+      enabled: true,
+      actions: { cash_sales: true },
+      maxSingleSaleRwf: 100000,
+      maxSales: 10,
+      maxTotalValueRwf: 1000000,
+    },
+  };
+  await prisma.$executeRawUnsafe(
+    `INSERT INTO pos_offline_snapshots
+      (id, company_id, user_id, device_id, register_id, warehouse_id, till_session_id,
+       snapshot_data, fiscal_mode, entitlement_version, queue_limit, issued_at, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13)`,
+    fixture.snapshotId,
+    fixture.companyId,
+    fixture.userId,
+    fixture.deviceId,
+    fixture.registerId,
+    fixture.warehouseId,
+    fixture.tillSessionId,
+    JSON.stringify(snapshotData),
+    'none',
+    1,
+    1000000,
+    new Date(issuedAt),
+    new Date(expiresAt),
+  );
+}
+
 function request(fixture, operations) {
   const headers = { 'x-device-token': deviceToken };
   return {
@@ -96,7 +152,12 @@ function request(fixture, operations) {
     user: { id: fixture.userId },
     posAuthContext: {
       company: { id: fixture.companyId },
-      register: { id: fixture.registerId, claimedDeviceId: fixture.deviceId },
+      session: { userId: fixture.userId },
+      register: {
+        id: fixture.registerId,
+        code: fixture.registerId,
+        claimedDeviceId: fixture.deviceId,
+      },
       posDevice: {
         id: objectId(),
         companyId: fixture.companyId,
@@ -121,10 +182,16 @@ function request(fixture, operations) {
 async function cleanup(companyId) {
   await prisma.$executeRawUnsafe('DELETE FROM pos_sync_exceptions WHERE company_id = $1', companyId);
   await prisma.$executeRawUnsafe('DELETE FROM pos_processed_operations WHERE company_id = $1', companyId);
+  await prisma.$executeRawUnsafe('DELETE FROM pos_offline_snapshots WHERE company_id = $1', companyId);
 }
 
 describe('POS offline sync PostgreSQL integration', () => {
   const integrationTest = testDatabaseUrl ? test : test.skip;
+  const originalJwtSecret = process.env.JWT_SECRET;
+
+  beforeAll(() => {
+    process.env.JWT_SECRET = 'pos-offline-sync-postgres-integration-test-secret';
+  });
 
   beforeEach(() => {
     saleController.mockReset();
@@ -137,28 +204,34 @@ describe('POS offline sync PostgreSQL integration', () => {
       registerId: objectId(),
       userId: objectId(),
     };
-    const signedOperation = operation(fixture, 1, `lost-ack-${objectId()}`);
     let releaseSale;
-    let markSaleEntered;
-    const saleGate = new Promise((resolve) => {
-      releaseSale = resolve;
-    });
-    const saleEntered = new Promise((resolve) => {
-      markSaleEntered = resolve;
-    });
-    saleController.mockImplementation(async (_req, res) => {
-      markSaleEntered();
-      await saleGate;
-      return res.status(201).json({
-        success: true,
-        data: { _id: 'invoice-once', referenceNo: 'INV-ONCE' },
-      });
-    });
-    const syncRequest = request(fixture, [signedOperation]);
-
     try {
+      await createSnapshot(fixture);
+      const signedOperation = operation(fixture, 1, `lost-ack-${objectId()}`);
+      let markSaleEntered;
+      const saleGate = new Promise((resolve) => {
+        releaseSale = resolve;
+      });
+      const saleEntered = new Promise((resolve) => {
+        markSaleEntered = resolve;
+      });
+      saleController.mockImplementation(async (_req, res) => {
+        markSaleEntered();
+        await saleGate;
+        return res.status(201).json({
+          success: true,
+          data: { _id: 'invoice-once', referenceNo: 'INV-ONCE' },
+        });
+      });
+      const syncRequest = request(fixture, [signedOperation]);
       const firstAttempt = controller._private.processOperation(syncRequest, signedOperation, deviceToken);
-      await saleEntered;
+      await Promise.race([
+        saleEntered,
+        firstAttempt.then(
+          () => { throw new Error('The sale controller was not entered before operation processing completed.'); },
+          (error) => { throw error; },
+        ),
+      ]);
 
       const concurrentRetry = await controller._private.processOperation(syncRequest, signedOperation, deviceToken);
       expect(concurrentRetry).toMatchObject({
@@ -189,51 +262,54 @@ describe('POS offline sync PostgreSQL integration', () => {
       expect(rows[0].result).toMatchObject({ referenceNo: 'INV-ONCE' });
       expect(saleController).toHaveBeenCalledTimes(1);
     } finally {
-      releaseSale();
+      if (releaseSale) releaseSale();
       await cleanup(fixture.companyId);
     }
   });
 
-  integrationTest('persists independent outcomes when a batch contains a terminal failure', async () => {
+  integrationTest('persists a successful outcome before a later terminal batch failure', async () => {
     const fixture = {
       companyId: objectId(),
       deviceId: `device-${objectId()}`,
       registerId: objectId(),
       userId: objectId(),
     };
-    const failed = operation(fixture, 1, `invalid-sale-${objectId()}`, 999);
-    const succeeded = operation(fixture, 2, `valid-sale-${objectId()}`, 1200);
-    saleController.mockImplementation(async (req, res) => {
-      if (req.body.displayTotal === 999) {
-        return res.status(422).json({
-          success: false,
-          code: 'POS_TEST_TERMINAL_FAILURE',
-          message: 'A test operation failed validation.',
-        });
-      }
-      return res.status(201).json({
-        success: true,
-        data: { _id: 'independent-invoice', referenceNo: 'INV-INDEPENDENT' },
-      });
-    });
-    const res = response();
-
+    let deviceHeartbeatUpdate;
     try {
-      await controller.push(request(fixture, [failed, succeeded]), res, (error) => {
+      await createSnapshot(fixture);
+      const succeeded = operation(fixture, 1, `valid-sale-${objectId()}`, 1200);
+      const failed = operation(fixture, 2, `invalid-sale-${objectId()}`, 999);
+      saleController.mockImplementation(async (req, res) => {
+        if (req.body.displayTotal === 999) {
+          return res.status(422).json({
+            success: false,
+            code: 'POS_TEST_TERMINAL_FAILURE',
+            message: 'A test operation failed validation.',
+          });
+        }
+        return res.status(201).json({
+          success: true,
+          data: { _id: 'independent-invoice', referenceNo: 'INV-INDEPENDENT' },
+        });
+      });
+      const res = response();
+      deviceHeartbeatUpdate = jest.spyOn(prisma.posDevice, 'update').mockResolvedValue({});
+
+      await controller.push(request(fixture, [succeeded, failed]), res, (error) => {
         if (error) throw error;
       });
 
       expect(res.statusCode).toBe(200);
       expect(res.body.data.results).toMatchObject([
         {
-          operationId: failed.operationId,
-          status: 'needs_review',
-          error: { code: 'POS_TEST_TERMINAL_FAILURE' },
-        },
-        {
           operationId: succeeded.operationId,
           status: 'synced',
           result: { _id: 'independent-invoice', referenceNo: 'INV-INDEPENDENT' },
+        },
+        {
+          operationId: failed.operationId,
+          status: 'needs_review',
+          error: { code: 'POS_TEST_TERMINAL_FAILURE' },
         },
       ]);
       const rows = await prisma.$queryRawUnsafe(
@@ -247,17 +323,20 @@ describe('POS offline sync PostgreSQL integration', () => {
         fixture.deviceId,
       );
       expect(rows).toEqual([
-        { operationId: failed.operationId, state: 'needs_review' },
         { operationId: succeeded.operationId, state: 'synced' },
+        { operationId: failed.operationId, state: 'needs_review' },
       ]);
       expect(exceptions).toEqual([{ operationId: failed.operationId, code: 'POS_TEST_TERMINAL_FAILURE' }]);
       expect(saleController).toHaveBeenCalledTimes(2);
     } finally {
+      if (deviceHeartbeatUpdate) deviceHeartbeatUpdate.mockRestore();
       await cleanup(fixture.companyId);
     }
   });
 
   afterAll(async () => {
     if (disconnectPrisma) await disconnectPrisma();
+    if (originalJwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = originalJwtSecret;
   });
 });

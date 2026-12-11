@@ -64,6 +64,7 @@ const {
 const {
   calculatePosLineAmounts,
   hashPosSalePayload,
+  isValidPosQuantity,
   lineValuesMatch,
   pendingCheckoutPayload,
   resolveProductTaxRate,
@@ -560,8 +561,16 @@ exports.createDirectSale = async (req, res, next) => {
       company: companyId,
       registerId: claimedRegister.code,
       status: 'open',
+      ...(tillSession?.id ? { _id: String(tillSession.id) } : {}),
     });
     if (!activeTill) {
+      if (tillSession?.id) {
+        return res.status(409).json({
+          success: false,
+          code: 'POS_TILL_SESSION_CHANGED',
+          message: 'The register shift changed. Refresh the POS and verify the active cashier session.',
+        });
+      }
       return res.status(400).json({
         success: false,
         code: 'POS_SHIFT_REQUIRED',
@@ -1068,12 +1077,12 @@ exports.createDirectSale = async (req, res, next) => {
           message: `${product.name} catalog price changed. Refresh the cart before completing this sale.`,
         });
       }
-      if (!Number.isFinite(quantity) || quantity <= 0 || quantity > Number.MAX_SAFE_INTEGER
+      if (!isValidPosQuantity(quantity)
         || !Number.isFinite(productPrice) || productPrice < 0 || productPrice > Number.MAX_SAFE_INTEGER) {
         return res.status(400).json({
           success: false,
           code: 'ERR_INVALID_SALE_LINE',
-          message: `Quantity or catalog price is invalid for ${product.name}`,
+          message: `Quantity must be positive with up to four decimal places, and the catalog price must be valid for ${product.name}`,
         });
       }
       if (!Number.isFinite(requestedUnitPrice) || requestedUnitPrice < 0 || !Number.isFinite(discountPct) || discountPct < 0 || discountPct > 100) {
@@ -3595,7 +3604,14 @@ exports.getCheckoutPaymentFlow = async (req, res, next) => {
 exports.getPosProducts = async (req, res, next) => {
   try {
     const companyId = req.user.company._id;
-    const { search, warehouseId, category, limit = 50, cursor: rawCursor } = req.query;
+    const {
+      search,
+      warehouseId,
+      category,
+      limit = 50,
+      cursor: rawCursor,
+      productIds: rawProductIds,
+    } = req.query;
     if (warehouseId) {
       const warehouse = await Warehouse.findOne({ _id: warehouseId, company: companyId, isActive: { $ne: false } });
       if (!warehouse) {
@@ -3623,9 +3639,25 @@ exports.getPosProducts = async (req, res, next) => {
     };
 
     const filters = [{ company: companyId, isActive: true }];
-    
+    if (String(req.query.excludeArchived || '').toLowerCase() === 'true') {
+      filters.push({ isArchived: { $ne: true } });
+    }
+
+    if (Object.prototype.hasOwnProperty.call(req.query, 'productIds')) {
+      const requestedIds = [...new Set(String(rawProductIds || '').split(',').map((id) => id.trim()).filter(Boolean))];
+      if (requestedIds.length > 100 || requestedIds.some((id) => !isObjectIdString(id))) {
+        return res.status(400).json({
+          success: false,
+          code: 'POS_PRODUCT_FILTER_INVALID',
+          message: 'The product filter is invalid.',
+        });
+      }
+      filters.push({ _id: { $in: requestedIds } });
+    }
+
     if (search && String(search).trim()) {
       const term = escapeRegex(String(search).trim());
+      const exactOnly = String(req.query.exactOnly || '').toLowerCase() === 'true';
       const alternateBarcodeMatches = await dbClient().product.findMany({
         where: {
           companyId: String(companyId),
@@ -3633,14 +3665,17 @@ exports.getPosProducts = async (req, res, next) => {
           alternateBarcodes: { has: String(search).trim().toUpperCase() },
         },
         select: { id: true },
-        take: 100,
+        take: 101,
       });
       // Prefix predicates keep the B-tree/trigram indexes usable for the hot
       // POS lookup. Barcode and SKU also get exact-match clauses so scans and
       // scanner input resolve without a leading-wildcard substring query.
-      const searchTerms = [
+      const exactTerms = [
         { barcode: { $regex: `^${term}$`, $options: 'i' } },
         { sku: { $regex: `^${term}$`, $options: 'i' } },
+      ];
+      const searchTerms = exactOnly ? exactTerms : [
+        ...exactTerms,
         { barcode: { $regex: `^${term}`, $options: 'i' } },
         { sku: { $regex: `^${term}`, $options: 'i' } },
         { name: { $regex: `^${term}`, $options: 'i' } },
@@ -3652,10 +3687,16 @@ exports.getPosProducts = async (req, res, next) => {
         { 'customFields.pharmacy.atcCode': { $regex: term, $options: 'i' } },
         { 'customFields.pharmacy.atcName': { $regex: term, $options: 'i' } },
       ];
+      if (!exactOnly && String(req.query.supermarketSearch || '').toLowerCase() === 'true') {
+        searchTerms.push(
+          { name: { $regex: term, $options: 'i' } },
+          { sku: { $regex: term, $options: 'i' } },
+        );
+      }
       if (alternateBarcodeMatches.length) {
         searchTerms.push({ _id: { $in: alternateBarcodeMatches.map((product) => product.id) } });
       }
-      if (isObjectIdString(search)) searchTerms.push({ _id: String(search).trim() });
+      if (!exactOnly && isObjectIdString(search)) searchTerms.push({ _id: String(search).trim() });
       filters.push({ $or: searchTerms });
     }
     if (category) filters.push({ category });

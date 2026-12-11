@@ -20,12 +20,14 @@ function query(rows) {
     sort: jest.fn(),
     session: jest.fn(),
     select: jest.fn(),
+    skip: jest.fn(),
     limit: jest.fn(),
     lean: jest.fn(),
   };
   q.sort.mockReturnValue(q);
   q.session.mockResolvedValue(rows);
   q.select.mockReturnValue(q);
+  q.skip.mockReturnValue(q);
   q.limit.mockReturnValue(q);
   q.lean.mockResolvedValue(rows);
   return q;
@@ -250,5 +252,29 @@ describe('shared POS tracked-stock service', () => {
     expect(StockBatch.find).toHaveBeenCalledWith({
       company: 'co', _id: { $in: ['batch-good', 'batch-held'] }, isQuarantined: true, qtyOnHand: { $gt: 0 },
     });
+  });
+
+  test('automatically selects the oldest available serials while skipping quarantined stock', async () => {
+    const serialQuery = query([
+      { serialNo: 'HELD', batch: 'batch-held' },
+      { serialNo: 'GOOD', batch: null },
+    ]);
+    StockSerialNumber.find.mockReturnValue(serialQuery);
+    StockBatch.find.mockReturnValue(query([{ _id: 'batch-held' }]));
+
+    const result = await findAvailableSerialsOutsideQuarantine({
+      companyId: 'co', productId: 'p', warehouseId: 'w', limit: 1,
+    });
+
+    expect(result.map((serial) => serial.serialNo)).toEqual(['GOOD']);
+    expect(StockSerialNumber.find).toHaveBeenCalledWith({
+      company: 'co',
+      product: 'p',
+      warehouse: 'w',
+      status: { $in: ['in_stock', 'returned'] },
+    });
+    expect(serialQuery.sort).toHaveBeenCalledWith({ createdAt: 1, serialNo: 1 });
+    expect(serialQuery.skip).toHaveBeenCalledWith(0);
+    expect(serialQuery.limit).toHaveBeenCalledWith(500);
   });
 });

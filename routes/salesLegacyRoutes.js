@@ -90,6 +90,15 @@ router.get(
   requirePosSellPermission,
   posScannerSettingsController.getOfflineIndex,
 );
+router.post(
+  '/offline-snapshot',
+  requirePosSessionAuth,
+  requirePosSellPermission,
+  requirePosPaymentPermission,
+  // Snapshot responses contain a one-use capability and are authorized by
+  // the bound cashier session, not the ERP account token.
+  posOfflineController.issueSnapshot,
+);
 
 // All remaining routes require ERP authentication.
 router.use(protect);
@@ -192,16 +201,6 @@ router.get(
 );
 router.post('/discounts/apply', canCreateSale, requirePosSessionAuth, requirePosSessionPermission('pos.till.discount'), idem(posDiscountApplicationController.apply));
 router.post('/direct-sale', canCreateSale, requireOnlinePosSession, requireOnlinePosPaymentPermission, logAction('sales_legacy_direct_sale'), idem(createDirectSale));
-router.post(
-  '/offline-snapshot',
-  canCreateSale,
-  requirePosSessionAuth,
-  requirePosSessionPermission('pos.payment.take'),
-  // Snapshot responses contain a one-use capability. They retain their
-  // snapshot-specific nonce/expiry contract and must never be cached by the
-  // generic response ledger.
-  posOfflineController.issueSnapshot,
-);
 router.get('/offline-conflicts', canManagePromotions, posOfflineController.listConflicts);
 router.post('/offline-conflicts/:conflictId/resolve', canManagePromotions, idem(posOfflineController.resolveConflict));
 
